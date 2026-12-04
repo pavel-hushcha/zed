@@ -9812,6 +9812,20 @@ impl Repository {
         })
     }
 
+    /// Recovers a Subversion working copy from an interrupted operation.
+    pub fn svn_cleanup(&mut self) -> oneshot::Receiver<Result<()>> {
+        self.send_job("svn_cleanup", None, move |repo, _cx| async move {
+            match repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.svn_cleanup().await
+                }
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Cleaning up isn't supported in remote projects yet")
+                }
+            }
+        })
+    }
+
     pub fn create_archive_checkpoint(&mut self) -> oneshot::Receiver<Result<(String, String)>> {
         let id = self.id;
         self.send_job(
