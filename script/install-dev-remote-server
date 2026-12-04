@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+#
+# Builds the remote server for a dev build of Zed, and puts it where the dev build looks
+# for one to upload when it connects to a host over SSH.
+#
+# Dev builds have no published remote server to download, so run this after building Zed
+# and again whenever the checkout changes. The next connection to each host replaces the
+# server there.
+#
+# Usage: script/install-dev-remote-server [x86_64|aarch64]
+#
+# The argument is the architecture of the Linux hosts to connect to (`uname -m` there).
+
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+arch="${1:-x86_64}"
+case "$arch" in
+    x86_64 | aarch64) ;;
+    *)
+        echo "Usage: $0 [x86_64|aarch64]" >&2
+        exit 1
+        ;;
+esac
+triple="${arch}-unknown-linux-musl"
+
+if ! command -v zig >/dev/null; then
+    echo "zig not found on \$PATH. Install it first, e.g. with: brew install zig" >&2
+    exit 1
+fi
+if ! command -v cargo-zigbuild >/dev/null; then
+    cargo install --locked cargo-zigbuild
+fi
+rustup target add "$triple"
+
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" cargo zigbuild \
+    --release \
+    --package remote_server \
+    --target "$triple" \
+    --target-dir target/remote_server
+
+case "$(uname -s)" in
+    Darwin) data_dir="$HOME/Library/Application Support/Zed" ;;
+    *) data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/zed" ;;
+esac
+destination_dir="$data_dir/remote_servers"
+destination="$destination_dir/zed-remote-server-dev-linux-$arch"
+
+mkdir -p "$destination_dir"
+gzip -c "target/remote_server/$triple/release/remote-server" >"$destination.gz.tmp"
+mv "$destination.gz.tmp" "$destination.gz"
+# An uncompressed copy would take precedence over the one that was just built.
+rm -f "$destination"
+
+echo "Installed $destination.gz"
+echo "Zed Dev uploads it the next time it connects to a linux-$arch host."
