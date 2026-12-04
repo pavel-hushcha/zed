@@ -1080,15 +1080,39 @@ impl SshRemoteConnection {
             && !self.ssh_platform.os.is_windows()
             && let Some(prebuilt) = super::prebuilt_dev_server(&self.ssh_platform).await
         {
-            let fingerprint_path = format!("{}.fingerprint", dst_path.display(self.path_style()));
-            let fingerprint_on_server = self
+            // This can't be named after the binary: when the remote server starts, it deletes
+            // the files in this directory that look like other versions of itself.
+            let fingerprint_path = paths::remote_server_dir_relative()
+                .join(RelPath::from_unix_str("dev-build-fingerprint").context("invalid path")?)
+                .display(self.path_style())
+                .into_owned();
+            let shell_kind = ShellKind::Posix;
+            let quoted_fingerprint = shell_kind
+                .try_quote(&prebuilt.fingerprint)
+                .context("shell quoting")?;
+            let quoted_fingerprint_path = shell_kind
+                .try_quote(&fingerprint_path)
+                .context("shell quoting")?;
+            // The comparison happens on the host and only its exit status is used, because
+            // a host's shell startup files can print things into the output of a command.
+            let check = format!(
+                "test \"$(cat {quoted_fingerprint_path} 2>/dev/null)\" = {quoted_fingerprint}"
+            );
+            let fingerprint_matches = self
                 .socket
-                .run_command(self.ssh_shell_kind, "cat", &[&fingerprint_path], false)
+                .run_command(
+                    self.ssh_shell_kind,
+                    "sh",
+                    &shell_kind.args_for_shell(false, check),
+                    false,
+                )
                 .await
-                .ok();
-            let is_current = binary_exists_on_server
-                && fingerprint_on_server.as_deref().map(str::trim)
-                    == Some(prebuilt.fingerprint.as_str());
+                .is_ok();
+            let is_current = binary_exists_on_server && fingerprint_matches;
+            log::info!(
+                "prebuilt dev remote server {:?}: on host: {binary_exists_on_server}, same build: {fingerprint_matches}",
+                prebuilt.path
+            );
             if !is_current {
                 let tmp_path = paths::remote_server_dir_relative().join(
                     RelPath::from_unix_str(&format!(
@@ -1109,16 +1133,7 @@ impl SshRemoteConnection {
                     .await
                     .context("installing the prebuilt remote server")?;
 
-                let shell_kind = ShellKind::Posix;
-                let script = format!(
-                    "printf %s {} > {}",
-                    shell_kind
-                        .try_quote(&prebuilt.fingerprint)
-                        .context("shell quoting")?,
-                    shell_kind
-                        .try_quote(&fingerprint_path)
-                        .context("shell quoting")?,
-                );
+                let script = format!("printf %s {quoted_fingerprint} > {quoted_fingerprint_path}");
                 let args = shell_kind.args_for_shell(false, script);
                 self.socket
                     .run_command(self.ssh_shell_kind, "sh", &args, false)
