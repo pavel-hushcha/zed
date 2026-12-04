@@ -111,6 +111,8 @@ actions!(
         PullRebase,
         /// Fetches changes from the remote repository.
         Fetch,
+        /// Cleans up a Subversion working copy after an interrupted operation.
+        SvnCleanup,
         /// Fetches changes from a specific remote.
         FetchFrom,
         /// Creates a new commit with staged changes.

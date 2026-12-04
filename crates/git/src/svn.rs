@@ -11,6 +11,9 @@
 //! the index text of every file is its `BASE` text, so the diff gutter shows all local
 //! changes.
 
+mod branches;
+mod stash;
+
 use crate::blame::{Blame, BlameEntry};
 use crate::repository::{
     AskPassDelegate, Branch, BranchesScanResult, CommitData, CommitDataReader, CommitDetails,
@@ -29,6 +32,7 @@ use crate::{DOT_GIT, DOT_SVN, Oid, RunHook};
 use anyhow::{Context as _, Result, anyhow, bail};
 use askpass::IKnowWhatIAmDoingAndIHaveReadTheDocs;
 use async_channel::Sender;
+use branches::{BranchLocation, ListedBranch};
 use collections::{HashMap, HashSet};
 use futures::future::{BoxFuture, Either, Shared};
 use futures::{AsyncWriteExt as _, FutureExt as _};
@@ -271,6 +275,10 @@ struct SvnState {
     /// reuses it. An unfinished blame is shared too, so that a slow server doesn't keep
     /// restarting it every time the buffer is edited.
     base_blames: HashMap<String, (BaseBlameKey, SharedBaseBlame)>,
+    /// The trunk, branches and tags on the server, which are listed when the working
+    /// copy is opened and whenever it checks for updates.
+    branches: Option<Vec<ListedBranch>>,
+    branches_requested: bool,
 }
 
 type SharedBaseBlame = Shared<Task<Result<Arc<BaseBlame>, Arc<anyhow::Error>>>>;
@@ -325,6 +333,40 @@ impl SvnRepository {
         &self.svn.working_directory
     }
 
+    fn stash(
+        &self,
+        paths: Vec<RepoPath>,
+        only_included: bool,
+        message: Option<String>,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'static, Result<()>> {
+        let svn = self.svn.clone();
+        let admin_dir = self.admin_dir.clone();
+        self.executor
+            .spawn(async move {
+                let branch = svn
+                    .run(["info", "--xml"])
+                    .await
+                    .and_then(|info| parse_info(&info))
+                    .log_err()
+                    .map(|info| match BranchLocation::parse(&info.relative_url) {
+                        Some(location) => location.name(),
+                        None => branch_name(&info.relative_url),
+                    });
+                stash::save(
+                    &svn,
+                    &admin_dir,
+                    &paths,
+                    only_included,
+                    message,
+                    branch,
+                    &env,
+                )
+                .await
+            })
+            .boxed()
+    }
+
     fn unsupported<T: Send + 'static>(&self, operation: &str) -> BoxFuture<'static, Result<T>> {
         let message = format!("{operation} is not supported in Subversion working copies");
         async move { Err(anyhow!(message)) }.boxed()
@@ -371,6 +413,65 @@ impl SvnRepository {
                     .detach();
                 None
             }
+        }
+    }
+
+    /// Returns the other branches on the server. They're listed in the background the
+    /// first time, without waiting long, so that a slow server doesn't hold up the UI.
+    async fn listed_branches(&self, location: &BranchLocation) -> Vec<ListedBranch> {
+        {
+            let mut state = self.state.lock();
+            if let Some(branches) = &state.branches {
+                return branches.clone();
+            }
+            if state.branches_requested {
+                return Vec::new();
+            }
+            state.branches_requested = true;
+        }
+        let svn = self.svn.clone();
+        let state = self.state.clone();
+        let location = location.clone();
+        let load = async move {
+            let branches = branches::list(&svn, &location).await?;
+            state.lock().branches = Some(branches.clone());
+            anyhow::Ok(branches)
+        }
+        .boxed();
+        let timeout = self.executor.timer(Duration::from_secs(1));
+        match futures::future::select(load, timeout).await {
+            Either::Left((branches, _)) => branches.log_err().unwrap_or_default(),
+            Either::Right((_, load)) => {
+                self.executor
+                    .spawn(async move {
+                        load.await.log_err();
+                    })
+                    .detach();
+                Vec::new()
+            }
+        }
+    }
+
+    /// Finds where the working copy is checked out from, for operations on branches.
+    async fn branch_location(svn: &SvnBinary) -> Result<BranchLocation> {
+        let info = parse_info(&svn.run(["info", "--xml"]).await?)?;
+        BranchLocation::parse(&info.relative_url).with_context(|| {
+            format!(
+                "This working copy is checked out from {}, which isn't in a trunk, branches or tags directory, so it has no branches",
+                info.relative_url
+            )
+        })
+    }
+
+    /// Forgets what's known about the checked-out branch after switching to another one.
+    fn reset_branch_state(state: &Mutex<SvnState>, refresh_branches: bool) {
+        let mut state = state.lock();
+        state.incoming_revisions = None;
+        state.last_commit = None;
+        state.committed_revisions.clear();
+        if refresh_branches {
+            state.branches = None;
+            state.branches_requested = false;
         }
     }
 
@@ -844,13 +945,20 @@ impl GitRepository for SvnRepository {
     }
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>> {
-        async { Ok(GitStash::default()) }.boxed()
+        let admin_dir = self.admin_dir.clone();
+        self.executor
+            .spawn(async move { stash::entries(&admin_dir) })
+            .boxed()
     }
 
     fn branches(&self) -> BoxFuture<'_, Result<BranchesScanResult>> {
         async move {
             let info = parse_info(&self.svn.run(["info", "--xml"]).await?)?;
-            let name = branch_name(&info.relative_url);
+            let location = BranchLocation::parse(&info.relative_url);
+            let name = match &location {
+                Some(location) => location.name(),
+                None => branch_name(&info.relative_url),
+            };
             let behind = self.state.lock().incoming_revisions.unwrap_or(0);
             let mut head_commit = self.head_commit().await.ok();
             if let Some(commit) = head_commit.as_mut()
@@ -873,19 +981,40 @@ impl GitRepository for SvnRepository {
                     has_parent: false,
                 }
             });
-            Ok(BranchesScanResult {
-                branches: vec![Branch {
-                    is_head: true,
-                    ref_name: format!("refs/heads/{name}").into(),
-                    upstream: Some(Upstream {
-                        ref_name: format!("refs/remotes/{REMOTE_NAME}/{name}").into(),
-                        tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus {
-                            ahead: 0,
-                            behind,
-                        }),
+            let mut branches = vec![Branch {
+                is_head: true,
+                ref_name: format!("refs/heads/{name}").into(),
+                upstream: Some(Upstream {
+                    ref_name: format!("refs/remotes/{REMOTE_NAME}/{name}").into(),
+                    tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus {
+                        ahead: 0,
+                        behind,
                     }),
-                    most_recent_commit,
-                }],
+                }),
+                most_recent_commit,
+            }];
+            if let Some(location) = &location {
+                for branch in self.listed_branches(location).await {
+                    if branch.name == name {
+                        continue;
+                    }
+                    branches.push(Branch {
+                        is_head: false,
+                        ref_name: format!("refs/heads/{}", branch.name).into(),
+                        upstream: None,
+                        // Listing branches doesn't load commit messages.
+                        most_recent_commit: branch.commit.map(|commit| CommitSummary {
+                            sha: Oid::from_svn_revision(commit.revision).to_string().into(),
+                            subject: format!("r{}", commit.revision).into(),
+                            commit_timestamp: commit.timestamp,
+                            author_name: commit.author.into(),
+                            has_parent: false,
+                        }),
+                    });
+                }
+            }
+            Ok(BranchesScanResult {
+                branches,
                 error: None,
                 // Subversion has no remote HEAD to point at a default branch.
                 remote_default_branch: None,
@@ -894,29 +1023,151 @@ impl GitRepository for SvnRepository {
         .boxed()
     }
 
-    fn change_branch(&self, _name: String) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Switching branches")
+    fn change_branch(&self, name: String) -> BoxFuture<'_, Result<()>> {
+        let svn = self.svn.clone();
+        let state = self.state.clone();
+        self.executor
+            .spawn(async move {
+                let location = Self::branch_location(&svn).await?;
+                let name = location.existing_branch_name(&name)?;
+                if name == location.name() {
+                    return Ok(());
+                }
+                // Like `git switch`, this carries local changes over to the other branch.
+                svn.run_with_args(
+                    [OsString::from("switch"), "--".into()],
+                    [branches::url_target(&location.checkout_url(&name))],
+                )
+                .await?;
+                Self::reset_branch_state(&state, false);
+                Ok(())
+            })
+            .boxed()
     }
 
     fn create_branch(
         &self,
-        _name: String,
-        _base_branch: Option<String>,
+        name: String,
+        base_branch: Option<String>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Creating branches")
+        let svn = self.svn.clone();
+        let state = self.state.clone();
+        self.executor
+            .spawn(async move {
+                let location = Self::branch_location(&svn).await?;
+                let name = location.new_branch_name(&name)?;
+                let base = match &base_branch {
+                    Some(base) => location.existing_branch_name(base)?,
+                    None => location.name(),
+                };
+                // A branch is a copy made on the server, so this is a commit.
+                svn.run_with_args(
+                    [
+                        OsString::from("copy"),
+                        "--parents".into(),
+                        "-m".into(),
+                        format!("Create {name} from {base}").into(),
+                        "--".into(),
+                    ],
+                    [
+                        branches::url_target(&branches::branch_url(&base)),
+                        branches::url_target(&branches::branch_url(&name)),
+                    ],
+                )
+                .await?;
+                // Like `git switch -c`, move to the new branch along with any local
+                // changes. Tags mark a revision and aren't meant to be worked on.
+                if !branches::is_tag(&name) {
+                    svn.run_with_args(
+                        [OsString::from("switch"), "--".into()],
+                        [branches::url_target(&location.checkout_url(&name))],
+                    )
+                    .await?;
+                }
+                Self::reset_branch_state(&state, true);
+                Ok(())
+            })
+            .boxed()
     }
 
-    fn rename_branch(&self, _branch: String, _new_name: String) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Renaming branches")
+    fn rename_branch(&self, branch: String, new_name: String) -> BoxFuture<'_, Result<()>> {
+        let svn = self.svn.clone();
+        let state = self.state.clone();
+        self.executor
+            .spawn(async move {
+                let location = Self::branch_location(&svn).await?;
+                let branch = location.existing_branch_name(&branch)?;
+                let new_name = location.new_branch_name(&new_name)?;
+                if branches::is_trunk(&branch) {
+                    bail!("The trunk can't be renamed");
+                }
+                svn.run_with_args(
+                    [
+                        OsString::from("move"),
+                        "--parents".into(),
+                        "-m".into(),
+                        format!("Rename {branch} to {new_name}").into(),
+                        "--".into(),
+                    ],
+                    [
+                        branches::url_target(&branches::branch_url(&branch)),
+                        branches::url_target(&branches::branch_url(&new_name)),
+                    ],
+                )
+                .await?;
+                // The working copy has to follow the branch it's checked out from.
+                if branch == location.name() {
+                    svn.run_with_args(
+                        [OsString::from("switch"), "--".into()],
+                        [branches::url_target(&location.checkout_url(&new_name))],
+                    )
+                    .await?;
+                }
+                Self::reset_branch_state(&state, true);
+                Ok(())
+            })
+            .boxed()
     }
 
     fn delete_branch(
         &self,
         _is_remote: bool,
-        _name: String,
-        _force: bool,
+        name: String,
+        force: bool,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Deleting branches")
+        let svn = self.svn.clone();
+        let state = self.state.clone();
+        self.executor
+            .spawn(async move {
+                let location = Self::branch_location(&svn).await?;
+                let name = location.existing_branch_name(&name)?;
+                if name == location.name() {
+                    bail!("{name} is checked out. Switch to another branch before deleting it.");
+                }
+                if branches::is_trunk(&name) {
+                    bail!("The trunk can't be deleted");
+                }
+                // The branch picker asks for confirmation when it sees this, and then
+                // deletes with `force`.
+                if !force {
+                    bail!("Deleting {name} removes it from the Subversion server for everyone");
+                }
+                // The branch stays in the repository's history, where it can be restored from.
+                svn.run_with_args(
+                    [
+                        OsString::from("delete"),
+                        "-m".into(),
+                        format!("Delete {name}").into(),
+                        "--".into(),
+                    ],
+                    [branches::url_target(&branches::branch_url(&name))],
+                )
+                .await?;
+                Self::reset_branch_state(&state, true);
+                // Deleting a branch doesn't affect the checked-out one.
+                Ok(())
+            })
+            .boxed()
     }
 
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>> {
@@ -1421,43 +1672,55 @@ impl GitRepository for SvnRepository {
 
     fn stash_paths(
         &self,
-        _paths: Vec<RepoPath>,
-        _message: Option<String>,
-        _env: Arc<HashMap<String, String>>,
+        paths: Vec<RepoPath>,
+        message: Option<String>,
+        env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Stashing")
+        self.stash(paths, false, message, env)
     }
 
     fn stash_staged(
         &self,
-        _message: Option<String>,
-        _env: Arc<HashMap<String, String>>,
+        message: Option<String>,
+        env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Stashing")
+        // "Staged" files are the ones that the next commit includes.
+        self.stash(Vec::new(), true, message, env)
     }
 
     fn stash_pop(
         &self,
-        _index: Option<usize>,
-        _env: Arc<HashMap<String, String>>,
+        index: Option<usize>,
+        env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Stashing")
+        let svn = self.svn.clone();
+        let admin_dir = self.admin_dir.clone();
+        self.executor
+            .spawn(async move { stash::apply(&svn, &admin_dir, index, true, &env).await })
+            .boxed()
     }
 
     fn stash_apply(
         &self,
-        _index: Option<usize>,
-        _env: Arc<HashMap<String, String>>,
+        index: Option<usize>,
+        env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Stashing")
+        let svn = self.svn.clone();
+        let admin_dir = self.admin_dir.clone();
+        self.executor
+            .spawn(async move { stash::apply(&svn, &admin_dir, index, false, &env).await })
+            .boxed()
     }
 
     fn stash_drop(
         &self,
-        _index: Option<usize>,
+        index: Option<usize>,
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Stashing")
+        let admin_dir = self.admin_dir.clone();
+        self.executor
+            .spawn(async move { stash::drop(&admin_dir, index) })
+            .boxed()
     }
 
     fn push(
@@ -1533,7 +1796,14 @@ impl GitRepository for SvnRepository {
                 .await?;
             check_output(&output)?;
             let commits = parse_log(&String::from_utf8_lossy(&output.stdout))?;
+            let listed_branches = match BranchLocation::parse(&info.relative_url) {
+                Some(location) => branches::list(&svn, &location).await.log_err(),
+                None => None,
+            };
             let mut state = state.lock();
+            if let Some(listed_branches) = listed_branches {
+                state.branches = Some(listed_branches);
+            }
             let incoming = commits
                 .iter()
                 .filter(|commit| {
@@ -1707,19 +1977,76 @@ impl GitRepository for SvnRepository {
 
     fn search_commits(
         &self,
-        _log_source: LogSource,
-        _search_args: SearchCommitArgs,
-        _request_tx: Sender<Oid>,
+        log_source: LogSource,
+        search_args: SearchCommitArgs,
+        request_tx: Sender<Oid>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.unsupported("Searching commits")
+        let svn = self.svn.clone();
+        let state = self.state.clone();
+        async move {
+            let query = search_args.query.trim();
+            if query.is_empty() {
+                return Ok(());
+            }
+            // A revision number finds that revision, like a SHA does in git.
+            if let Some(revision) = parse_revision_query(query) {
+                request_tx.send(Oid::from_svn_revision(revision)).await.ok();
+                return Ok(());
+            }
+            let (target, start) = match &log_source {
+                LogSource::Path(path) => (path_target(path.as_unix_str()), "BASE"),
+                LogSource::All | LogSource::Branch(_) | LogSource::Sha(_) => (".".into(), "HEAD"),
+            };
+            // The server matches the pattern against each revision's author, date and
+            // message, ignoring case.
+            let log = svn
+                .run_with_args(
+                    [
+                        OsString::from("log"),
+                        "--xml".into(),
+                        "-r".into(),
+                        format!("{start}:1").into(),
+                        "--search".into(),
+                        escape_search_pattern(query).into(),
+                        "--".into(),
+                    ],
+                    [target],
+                )
+                .await?;
+            let commits = parse_log(&log)?;
+            let revisions = commits
+                .iter()
+                .filter(|commit| {
+                    !search_args.case_sensitive
+                        || commit.message.contains(query)
+                        || commit.author.contains(query)
+                })
+                .take(MAX_HISTORY_LENGTH)
+                .map(|commit| commit.revision)
+                .collect::<Vec<_>>();
+            state.lock().insert_commits(commits);
+            for revision in revisions {
+                if request_tx
+                    .send(Oid::from_svn_revision(revision))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     fn file_history_changed_files(
         &self,
-        _paths: Vec<RepoPath>,
+        paths: Vec<RepoPath>,
         _commit_limit: usize,
     ) -> BoxFuture<'_, Result<Vec<FileHistoryChangedFileSets>>> {
-        self.unsupported("File history")
+        // This is a hint for edit predictions that's asked for as files are opened, and
+        // getting it would take a request to the server for each of them.
+        async move { Ok(vec![FileHistoryChangedFileSets::default(); paths.len()]) }.boxed()
     }
 
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
@@ -1780,6 +2107,16 @@ impl GitRepository for SvnRepository {
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>> {
         async { Ok(()) }.boxed()
+    }
+
+    fn svn_cleanup(&self) -> BoxFuture<'_, Result<()>> {
+        let svn = self.svn.clone();
+        self.executor
+            .spawn(async move {
+                svn.run(["cleanup"]).await?;
+                Ok(())
+            })
+            .boxed()
     }
 
     fn set_trusted(&self, trusted: bool) {
@@ -1889,6 +2226,27 @@ fn parse_revision(revision: &str) -> Option<u64> {
         return Some(revision);
     }
     revision.strip_prefix('r').unwrap_or(revision).parse().ok()
+}
+
+/// Recognizes a search for a revision, written as `r123` or `123`.
+fn parse_revision_query(query: &str) -> Option<u64> {
+    let digits = query.strip_prefix(['r', 'R']).unwrap_or(query);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// `svn log --search` takes a glob pattern, so this makes it match `query` literally.
+fn escape_search_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len());
+    for character in query.chars() {
+        if matches!(character, '*' | '?' | '[' | ']' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern
 }
 
 fn parse_committed_revision(output: &str) -> Option<u64> {
@@ -2403,6 +2761,8 @@ struct StatusEntry {
     tree_conflicted: bool,
     /// Whether the entry was scheduled for addition and so has no base revision.
     was_added: bool,
+    /// Whether the entry was added with history, by copying or moving another one.
+    copied: bool,
     changelist: Option<String>,
 }
 
@@ -2464,6 +2824,7 @@ fn parse_status(xml: &str) -> Result<Vec<StatusEntry>> {
                     was_added: item == ItemStatus::Added
                         || (wc_status.child("commit").is_none()
                             && revision.is_none_or(|revision| revision == "-1")),
+                    copied: wc_status.attribute("copied") == Some("true"),
                     changelist: changelist.clone(),
                 });
             }
@@ -3102,6 +3463,7 @@ Cannot display: file marked as a binary type.
             props: "none".to_string(),
             tree_conflicted: false,
             was_added: item == ItemStatus::Added,
+            copied: false,
             changelist: None,
         };
         let directory = tempfile::tempdir().unwrap();
@@ -4103,6 +4465,454 @@ Cannot display: file marked as a binary type.
         assert_eq!(
             fs::read_to_string(working_copy.join("a.txt")).unwrap(),
             "one\ntwo\n"
+        );
+    }
+    fn branch_names(branches: &[Branch]) -> Vec<(String, bool)> {
+        let mut names = branches
+            .iter()
+            .map(|branch| (branch.name().to_string(), branch.is_head))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[gpui::test]
+    async fn test_branches(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let (url, working_copy) = create_working_copy(root.path(), &[("a.txt", "one\n")]);
+        let repository = open(&working_copy, cx);
+        let relative_url = |working_copy: &Path| {
+            run(
+                working_copy,
+                "svn",
+                &["info", "--show-item", "relative-url"],
+            )
+            .trim()
+            .to_string()
+        };
+
+        assert_eq!(
+            branch_names(&repository.branches().await.unwrap().branches),
+            [("trunk".to_string(), true)]
+        );
+
+        // Creating a branch copies the checked-out one on the server and switches to
+        // the copy, taking local changes along.
+        write_file(&working_copy, "a.txt", "one\nlocal\n");
+        repository
+            .create_branch("feature".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(relative_url(&working_copy), "^/branches/feature");
+        assert_eq!(
+            fs::read_to_string(working_copy.join("a.txt")).unwrap(),
+            "one\nlocal\n"
+        );
+        assert_eq!(
+            statuses(&repository, &[]).await,
+            [("a.txt".to_string(), staged(StatusCode::Modified))]
+        );
+        assert_eq!(
+            branch_names(&repository.branches().await.unwrap().branches),
+            [
+                ("branches/feature".to_string(), true),
+                ("trunk".to_string(), false)
+            ]
+        );
+        run(&working_copy, "svn", &["revert", "-q", "a.txt"]);
+
+        // Tags are created without switching to them, and branches can be based on
+        // any other branch.
+        repository
+            .create_branch("tags/v1.0".to_string(), Some("trunk".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(relative_url(&working_copy), "^/branches/feature");
+
+        // A branch made by someone else shows up after checking for updates.
+        let trunk_url = url.clone();
+        let other_url = format!("{}/branches/other", url.trim_end_matches("/trunk"));
+        run(
+            root.path(),
+            "svn",
+            &["copy", "-q", "-m", "Other", &trunk_url, &other_url],
+        );
+        repository
+            .fetch(
+                FetchOptions::All,
+                None,
+                Arc::new(HashMap::default()),
+                cx.to_async(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            branch_names(&repository.branches().await.unwrap().branches),
+            [
+                ("branches/feature".to_string(), true),
+                ("branches/other".to_string(), false),
+                ("tags/v1.0".to_string(), false),
+                ("trunk".to_string(), false),
+            ]
+        );
+
+        repository.change_branch("trunk".to_string()).await.unwrap();
+        assert_eq!(relative_url(&working_copy), "^/trunk");
+
+        // The checked-out branch and the trunk are protected.
+        assert!(
+            repository
+                .delete_branch(false, "trunk".to_string(), true)
+                .await
+                .is_err()
+        );
+        repository
+            .change_branch("branches/other".to_string())
+            .await
+            .unwrap();
+        assert!(
+            repository
+                .delete_branch(false, "branches/other".to_string(), true)
+                .await
+                .is_err()
+        );
+        assert!(
+            repository
+                .delete_branch(false, "trunk".to_string(), true)
+                .await
+                .is_err()
+        );
+
+        // Renaming the checked-out branch moves the working copy along with it.
+        repository
+            .rename_branch("branches/other".to_string(), "renamed".to_string())
+            .await
+            .unwrap();
+        assert_eq!(relative_url(&working_copy), "^/branches/renamed");
+
+        // Deleting a branch affects everyone, so it has to be confirmed.
+        let error = repository
+            .delete_branch(false, "branches/feature".to_string(), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("removes it from the Subversion server for everyone"),
+            "{error}"
+        );
+        repository
+            .delete_branch(false, "branches/feature".to_string(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            branch_names(&repository.branches().await.unwrap().branches),
+            [
+                ("branches/renamed".to_string(), true),
+                ("tags/v1.0".to_string(), false),
+                ("trunk".to_string(), false),
+            ]
+        );
+        assert!(
+            repository
+                .change_branch("branches/feature".to_string())
+                .await
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_branches_of_subdirectory_checkout(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let (url, _) = create_working_copy(root.path(), &[("src/a.txt", "one\n")]);
+        // Check out only a directory inside the trunk.
+        let working_copy = root.path().join("src-only");
+        run(
+            root.path(),
+            "svn",
+            &[
+                "checkout",
+                "-q",
+                &format!("{url}/src"),
+                working_copy.to_str().unwrap(),
+            ],
+        );
+        let repository = open(&working_copy, cx);
+        repository
+            .create_branch("feature".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            run(
+                &working_copy,
+                "svn",
+                &["info", "--show-item", "relative-url"]
+            )
+            .trim(),
+            "^/branches/feature/src"
+        );
+        assert_eq!(
+            branch_names(&repository.branches().await.unwrap().branches),
+            [
+                ("branches/feature".to_string(), true),
+                ("trunk".to_string(), false)
+            ]
+        );
+        assert!(working_copy.join("a.txt").exists());
+    }
+
+    #[gpui::test]
+    async fn test_search_commits(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let (_, working_copy) = create_working_copy(root.path(), &[("a.txt", "one\n")]);
+        write_file(&working_copy, "a.txt", "one\ntwo\n");
+        run(
+            &working_copy,
+            "svn",
+            &["commit", "-q", "-m", "Fix the [parser] bug"],
+        );
+        write_file(&working_copy, "a.txt", "one\ntwo\nthree\n");
+        run(&working_copy, "svn", &["commit", "-q", "-m", "Add docs"]);
+        let repository = open(&working_copy, cx);
+
+        let search = async |query: &str, case_sensitive: bool| {
+            let (request_tx, request_rx) = async_channel::unbounded();
+            repository
+                .search_commits(
+                    LogSource::All,
+                    SearchCommitArgs {
+                        query: query.to_string().into(),
+                        case_sensitive,
+                    },
+                    request_tx,
+                )
+                .await
+                .unwrap();
+            let mut revisions = Vec::new();
+            while let Ok(oid) = request_rx.try_recv() {
+                revisions.push(oid.svn_revision().unwrap());
+            }
+            revisions
+        };
+
+        // Revision 1 creates the trunk, and 2 is the initial commit.
+        assert_eq!(search("parser", false).await, [3]);
+        assert_eq!(search("PARSER", false).await, [3]);
+        assert_eq!(search("PARSER", true).await, Vec::<u64>::new());
+        // Glob characters are matched literally.
+        assert_eq!(search("[parser]", false).await, [3]);
+        assert_eq!(search("*", false).await, Vec::<u64>::new());
+        assert_eq!(search("commit", false).await, [2]);
+        assert_eq!(search("r4", false).await, [4]);
+        assert_eq!(search("nothing like this", false).await, Vec::<u64>::new());
+    }
+
+    #[gpui::test]
+    async fn test_stash(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let (_, working_copy) = create_working_copy(
+            root.path(),
+            &[
+                ("a.txt", "one\n"),
+                ("deleted.txt", "deleted\n"),
+                ("missing.txt", "missing\n"),
+                ("old/inside.txt", "inside\n"),
+                ("untouched.txt", "untouched\n"),
+            ],
+        );
+        fs::write(working_copy.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
+        run(&working_copy, "svn", &["add", "-q", "image.bin"]);
+        run(&working_copy, "svn", &["commit", "-q", "-m", "Add image"]);
+        run(&working_copy, "svn", &["update", "-q"]);
+        let repository = open(&working_copy, cx);
+        let env = Arc::new(HashMap::default());
+
+        // Every kind of local change.
+        write_file(&working_copy, "a.txt", "one\nlocal\n");
+        fs::write(working_copy.join("image.bin"), [1u8, 2, 3]).unwrap();
+        run(
+            &working_copy,
+            "svn",
+            &["delete", "-q", "deleted.txt", "old"],
+        );
+        fs::remove_file(working_copy.join("missing.txt")).unwrap();
+        write_file(&working_copy, "new/added.txt", "added\n");
+        run(&working_copy, "svn", &["add", "-q", "new"]);
+        write_file(&working_copy, "unversioned/deep/file.txt", "unversioned\n");
+        write_file(&working_copy, "loose.txt", "loose\n");
+        let statuses_before = statuses(&repository, &[]).await;
+        assert_eq!(statuses_before.len(), 8, "{statuses_before:?}");
+        assert_eq!(repository.stash_entries().await.unwrap().entries.len(), 0);
+
+        let all_paths = statuses_before
+            .iter()
+            .map(|(path, _)| repo_path(path))
+            .collect::<Vec<_>>();
+        repository
+            .stash_paths(all_paths, Some("Everything".to_string()), env.clone())
+            .await
+            .unwrap();
+
+        // The working copy is back to what was checked out.
+        assert_eq!(statuses(&repository, &[]).await, []);
+        assert_eq!(run(&working_copy, "svn", &["status"]), "");
+        assert_eq!(
+            fs::read_to_string(working_copy.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(working_copy.join("old/inside.txt").exists());
+        assert!(working_copy.join("missing.txt").exists());
+        assert!(!working_copy.join("new").exists());
+        assert!(!working_copy.join("unversioned").exists());
+        assert!(!working_copy.join("loose.txt").exists());
+        let stash = repository.stash_entries().await.unwrap();
+        assert_eq!(stash.entries.len(), 1);
+        assert_eq!(stash.entries[0].index, 0);
+        assert_eq!(stash.entries[0].message, "Everything");
+        assert_eq!(stash.entries[0].branch.as_deref(), Some("trunk"));
+
+        // A stash isn't applied over a file that changed in the meantime.
+        write_file(&working_copy, "a.txt", "one\nother\n");
+        let error = repository
+            .stash_pop(None, env.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("a.txt"), "{error}");
+        assert_eq!(
+            statuses(&repository, &[]).await,
+            [("a.txt".to_string(), staged(StatusCode::Modified))]
+        );
+        assert!(!working_copy.join("new").exists());
+        assert_eq!(repository.stash_entries().await.unwrap().entries.len(), 1);
+        run(&working_copy, "svn", &["revert", "-q", "a.txt"]);
+
+        // Applying keeps the stash, and brings every change back.
+        repository.stash_apply(Some(0), env.clone()).await.unwrap();
+        assert_eq!(statuses(&repository, &[]).await, statuses_before);
+        assert_eq!(
+            fs::read_to_string(working_copy.join("a.txt")).unwrap(),
+            "one\nlocal\n"
+        );
+        assert_eq!(
+            fs::read(working_copy.join("image.bin")).unwrap(),
+            [1u8, 2, 3]
+        );
+        assert_eq!(
+            fs::read_to_string(working_copy.join("unversioned/deep/file.txt")).unwrap(),
+            "unversioned\n"
+        );
+        assert!(!working_copy.join("old").exists());
+        assert!(!working_copy.join("missing.txt").exists());
+        assert_eq!(repository.stash_entries().await.unwrap().entries.len(), 1);
+        repository.stash_drop(Some(0), env.clone()).await.unwrap();
+        assert_eq!(repository.stash_entries().await.unwrap().entries.len(), 0);
+
+        // Only the requested paths are stashed, and newer stashes come first.
+        repository
+            .stash_paths(vec![repo_path("a.txt")], None, env.clone())
+            .await
+            .unwrap();
+        repository
+            .stash_paths(
+                vec![repo_path("new/added.txt"), repo_path("loose.txt")],
+                Some("Second".to_string()),
+                env.clone(),
+            )
+            .await
+            .unwrap();
+        let remaining = statuses(&repository, &[]).await;
+        assert_eq!(remaining.len(), 5, "{remaining:?}");
+        assert!(!working_copy.join("new/added.txt").exists());
+        let stash = repository.stash_entries().await.unwrap();
+        assert_eq!(
+            stash
+                .entries
+                .iter()
+                .map(|entry| entry.message.as_str())
+                .collect::<Vec<_>>(),
+            ["Second", "WIP on trunk"]
+        );
+
+        // Popping deletes the stash.
+        repository.stash_pop(Some(1), env.clone()).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(working_copy.join("a.txt")).unwrap(),
+            "one\nlocal\n"
+        );
+        repository.stash_pop(None, env.clone()).await.unwrap();
+        assert_eq!(statuses(&repository, &[]).await, statuses_before);
+        assert_eq!(repository.stash_entries().await.unwrap().entries.len(), 0);
+        assert!(repository.stash_pop(None, env.clone()).await.is_err());
+
+        // Files left out of the next commit stay when stashing what's staged.
+        repository
+            .unstage_paths(vec![repo_path("a.txt")], env.clone())
+            .await
+            .unwrap();
+        let statuses_with_a_unstaged = statuses(&repository, &[]).await;
+        repository.stash_staged(None, env.clone()).await.unwrap();
+        assert_eq!(
+            statuses(&repository, &[]).await,
+            [
+                ("a.txt".to_string(), unstaged(StatusCode::Modified)),
+                ("loose.txt".to_string(), FileStatus::Untracked),
+                (
+                    "unversioned/deep/file.txt".to_string(),
+                    FileStatus::Untracked
+                ),
+            ]
+        );
+        repository.stash_pop(None, env.clone()).await.unwrap();
+        let statuses_after = statuses(&repository, &[]).await;
+        assert_eq!(statuses_after, statuses_with_a_unstaged);
+
+        // Changes that a stash can't hold are refused before anything is reverted.
+        run(
+            &working_copy,
+            "svn",
+            &["move", "-q", "untouched.txt", "moved.txt"],
+        );
+        let error = repository
+            .stash_paths(vec![repo_path("moved.txt")], None, env.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("moved or copied"), "{error}");
+        assert!(working_copy.join("moved.txt").exists());
+        assert_eq!(repository.stash_entries().await.unwrap().entries.len(), 0);
+    }
+
+    #[gpui::test]
+    async fn test_cleanup(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let (_, working_copy) = create_working_copy(root.path(), &[("a.txt", "one\n")]);
+        let repository = open(&working_copy, cx);
+        write_file(&working_copy, "a.txt", "one\nlocal\n");
+        repository.svn_cleanup().await.unwrap();
+        // Cleaning up leaves local changes alone.
+        assert_eq!(
+            statuses(&repository, &[]).await,
+            [("a.txt".to_string(), staged(StatusCode::Modified))]
         );
     }
 }
