@@ -488,15 +488,18 @@ enum DiffKind {
 struct GitDiffOperations {
     project: WeakEntity<Project>,
     kind: DiffKind,
+    /// Subversion commits whole files, so its hunks can be restored but not staged.
+    supports_hunk_staging: bool,
 }
 
 impl DiffOperations for GitDiffOperations {
     fn supports_staging(&self) -> bool {
-        matches!(self.kind, DiffKind::Unstaged | DiffKind::Uncommitted)
+        self.supports_hunk_staging
+            && matches!(self.kind, DiffKind::Unstaged | DiffKind::Uncommitted)
     }
 
     fn supports_unstaging(&self) -> bool {
-        matches!(self.kind, DiffKind::Staged | DiffKind::Uncommitted)
+        self.supports_hunk_staging && matches!(self.kind, DiffKind::Staged | DiffKind::Uncommitted)
     }
 
     fn supports_restore(&self) -> bool {
@@ -948,16 +951,25 @@ impl LocalRepositoryState {
                     HashMap::default()
                 });
         let search_paths = environment.get("PATH").map(|val| val.to_owned());
+        let binary_name = if git::svn::is_svn_admin_dir(&dot_git_abs_path) {
+            "svn"
+        } else {
+            "git"
+        };
         let backend = cx
             .background_spawn({
                 let fs = fs.clone();
                 async move {
                     let system_git_binary_path = search_paths
                         .and_then(|search_paths| {
-                            which::which_in("git", Some(search_paths), &work_directory_abs_path)
-                                .ok()
+                            which::which_in(
+                                binary_name,
+                                Some(search_paths),
+                                &work_directory_abs_path,
+                            )
+                            .ok()
                         })
-                        .or_else(|| which::which("git").ok());
+                        .or_else(|| which::which(binary_name).ok());
                     fs.open_repo(&dot_git_abs_path, system_git_binary_path.as_deref())
                         .with_context(|| format!("opening repository at {dot_git_abs_path:?}"))
                 }
@@ -2081,6 +2093,9 @@ impl GitStore {
 
             let git_store = cx.weak_entity();
             let project = this.project.clone();
+            let supports_hunk_staging = this
+                .repository_and_path_for_buffer_id(buffer_id, cx)
+                .is_none_or(|(repository, _)| !repository.read(cx).is_svn());
             let diff_state = this
                 .diffs
                 .entry(buffer_id)
@@ -2106,7 +2121,11 @@ impl GitStore {
                                 cx,
                             );
                             if let Some(project) = project.clone() {
-                                diff.set_operations(Arc::new(GitDiffOperations { project, kind }));
+                                diff.set_operations(Arc::new(GitDiffOperations {
+                                    project,
+                                    kind,
+                                    supports_hunk_staging,
+                                }));
                             }
                             diff
                         })
@@ -2137,7 +2156,11 @@ impl GitStore {
                                 cx,
                             );
                             if let Some(project) = project.clone() {
-                                diff.set_operations(Arc::new(GitDiffOperations { project, kind }));
+                                diff.set_operations(Arc::new(GitDiffOperations {
+                                    project,
+                                    kind,
+                                    supports_hunk_staging,
+                                }));
                             }
                             diff
                         })
@@ -2153,7 +2176,11 @@ impl GitStore {
                                 cx,
                             );
                             if let Some(project) = project.clone() {
-                                diff.set_operations(Arc::new(GitDiffOperations { project, kind }));
+                                diff.set_operations(Arc::new(GitDiffOperations {
+                                    project,
+                                    kind,
+                                    supports_hunk_staging,
+                                }));
                             }
                             diff
                         })
@@ -2199,6 +2226,7 @@ impl GitStore {
                                     diff.set_operations(Arc::new(GitDiffOperations {
                                         project,
                                         kind: DiffKind::Unstaged,
+                                        supports_hunk_staging,
                                     }));
                                 }
                                 diff
@@ -6368,6 +6396,13 @@ impl RepositorySnapshot {
                 .map(worktree_to_proto)
                 .collect(),
         }
+    }
+
+    /// Whether this is a Subversion working copy rather than a git repository.
+    pub fn is_svn(&self) -> bool {
+        self.path_style
+            .file_name(self.repository_dir_abs_path.as_ref())
+            .is_some_and(|file_name| file_name == std::ffi::OsStr::new(git::DOT_SVN))
     }
 
     /// Returns the main worktree path for this repository, if one exists.
