@@ -1147,6 +1147,12 @@ pub trait GitRepository: Send + Sync {
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>>;
 
+    /// Recovers a Subversion working copy from an interrupted operation, releasing the
+    /// locks it left behind.
+    fn svn_cleanup(&self) -> BoxFuture<'_, Result<()>> {
+        async move { anyhow::bail!("Only Subversion working copies can be cleaned up") }.boxed()
+    }
+
     fn set_trusted(&self, trusted: bool);
     fn is_trusted(&self) -> bool;
 

@@ -175,6 +175,14 @@ pub fn init(cx: &mut App) {
                     }
                 },
             );
+            workspace.register_action(|workspace, _: &git::SvnCleanup, _window, cx| {
+                let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.svn_cleanup(cx);
+                });
+            });
             workspace.register_action(|workspace, _: &git::Fetch, window, cx| {
                 let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
                     return;
@@ -1273,7 +1281,9 @@ mod remote_button {
                     if is_svn {
                         return context_menu
                             .action("Check for Updates", git::Fetch.boxed_clone())
-                            .action("Update", git::Pull.boxed_clone());
+                            .action("Update", git::Pull.boxed_clone())
+                            .separator()
+                            .action("Clean Up", git::SvnCleanup.boxed_clone());
                     }
                     context_menu
                         .action("Fetch", git::Fetch.boxed_clone())
