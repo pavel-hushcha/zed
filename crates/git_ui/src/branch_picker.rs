@@ -813,11 +813,23 @@ impl BranchDeleteForceDeletePrompt {
     }
 }
 
-const BRANCH_DELETE_FORCE_DELETE_PROMPTS: &[BranchDeleteForceDeletePrompt] =
-    &[BranchDeleteForceDeletePrompt {
+const BRANCH_DELETE_FORCE_DELETE_PROMPTS: &[BranchDeleteForceDeletePrompt] = &[
+    BranchDeleteForceDeletePrompt {
         required_error_substrings: &["not fully merged"],
         message: unmerged_branch_force_delete_prompt,
-    }];
+    },
+    // Subversion branches only exist on the server, so deleting one is confirmed first.
+    BranchDeleteForceDeletePrompt {
+        required_error_substrings: &["removes it from the subversion server for everyone"],
+        message: svn_branch_force_delete_prompt,
+    },
+];
+
+fn svn_branch_force_delete_prompt(branch_name: &str) -> String {
+    format!(
+        "Deleting \"{branch_name}\" removes it from the Subversion server for everyone. It can be restored from the repository's history. Delete it?"
+    )
+}
 
 fn unmerged_branch_force_delete_prompt(branch_name: &str) -> String {
     format!("Branch \"{branch_name}\" is not fully merged. Force delete it?")
