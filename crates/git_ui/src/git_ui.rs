@@ -973,6 +973,7 @@ fn render_remote_button(
     branch: &Branch,
     keybinding_target: FocusHandle,
     menu_key_context: Option<KeyContext>,
+    is_svn: bool,
     in_progress_operation: Option<RemoteOperationKind>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
 ) -> impl IntoElement {
@@ -983,8 +984,28 @@ fn render_remote_button(
         keybinding_target.clone(),
         menu_key_context,
         menu_handle,
+        is_svn,
     )
     .into_any_element();
+
+    if is_svn {
+        // Subversion commits go straight to the server, so the only remote operation
+        // is updating the working copy.
+        let behind = match upstream {
+            Some(Upstream {
+                tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { behind, .. }),
+                ..
+            }) => *behind,
+            _ => 0,
+        };
+        return remote_button::render_update_button(
+            keybinding_target,
+            id,
+            behind,
+            in_progress_operation,
+            right,
+        );
+    }
 
     match upstream {
         Some(Upstream {
@@ -1039,6 +1060,37 @@ mod remote_button {
         PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
     };
 
+    pub fn render_update_button(
+        keybinding_target: FocusHandle,
+        id: SharedString,
+        behind: u32,
+        in_progress_operation: Option<RemoteOperationKind>,
+        right: AnyElement,
+    ) -> SplitButton {
+        split_button(
+            id,
+            "Update",
+            0,
+            behind as usize,
+            (behind == 0).then_some(IconName::ArrowCircle),
+            in_progress_operation,
+            right,
+            true,
+            move |_, window, cx| {
+                window.dispatch_action(Box::new(git::Pull), cx);
+            },
+            move |_window, cx| {
+                Tooltip::with_meta_in(
+                    "Update the working copy from the server",
+                    Some(&git::Pull),
+                    "svn update",
+                    &keybinding_target,
+                    cx,
+                )
+            },
+        )
+    }
+
     pub fn render_fetch_button(
         keybinding_target: FocusHandle,
         id: SharedString,
@@ -1053,6 +1105,7 @@ mod remote_button {
             Some(IconName::ArrowCircle),
             in_progress_operation,
             right,
+            false,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Fetch), cx);
             },
@@ -1083,6 +1136,7 @@ mod remote_button {
             None,
             in_progress_operation,
             right,
+            false,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
@@ -1114,6 +1168,7 @@ mod remote_button {
             None,
             in_progress_operation,
             right,
+            false,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Pull), cx);
             },
@@ -1137,6 +1192,7 @@ mod remote_button {
             Some(IconName::ExpandUp),
             in_progress_operation,
             right,
+            false,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
@@ -1166,6 +1222,7 @@ mod remote_button {
             Some(IconName::ExpandUp),
             in_progress_operation,
             right,
+            false,
             move |_, window, cx| {
                 window.dispatch_action(Box::new(git::Push), cx);
             },
@@ -1181,8 +1238,10 @@ mod remote_button {
         )
     }
 
-    fn in_progress_tooltip(operation: RemoteOperationKind) -> &'static str {
+    fn in_progress_tooltip(operation: RemoteOperationKind, is_svn: bool) -> &'static str {
         match operation {
+            RemoteOperationKind::Fetch if is_svn => "Checking for Updates…",
+            RemoteOperationKind::Pull if is_svn => "Update in Progress…",
             RemoteOperationKind::Fetch => "Fetch in Progress…",
             RemoteOperationKind::Pull => "Pull in Progress…",
             RemoteOperationKind::Push => "Push in Progress…",
@@ -1194,6 +1253,7 @@ mod remote_button {
         keybinding_target: FocusHandle,
         menu_key_context: Option<KeyContext>,
         menu_handle: PopoverMenuHandle<ContextMenu>,
+        is_svn: bool,
     ) -> impl IntoElement {
         let menu_open = menu_handle.is_deployed();
 
@@ -1205,11 +1265,17 @@ mod remote_button {
             .with_handle(menu_handle)
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |context_menu, _, _| {
-                    context_menu
+                    let context_menu = context_menu
                         .when_some(menu_key_context.clone(), |menu, menu_key_context| {
                             menu.parent_key_context(menu_key_context)
                         })
-                        .context(keybinding_target.clone())
+                        .context(keybinding_target.clone());
+                    if is_svn {
+                        return context_menu
+                            .action("Check for Updates", git::Fetch.boxed_clone())
+                            .action("Update", git::Pull.boxed_clone());
+                    }
+                    context_menu
                         .action("Fetch", git::Fetch.boxed_clone())
                         .action("Fetch From", git::FetchFrom.boxed_clone())
                         .action("Pull", git::Pull.boxed_clone())
@@ -1235,6 +1301,7 @@ mod remote_button {
         left_icon: Option<IconName>,
         in_progress_operation: Option<RemoteOperationKind>,
         right: AnyElement,
+        is_svn: bool,
         left_on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> SplitButton {
@@ -1295,7 +1362,7 @@ mod remote_button {
             .on_click(left_on_click)
             .tooltip(move |window, cx| {
                 if let Some(operation) = in_progress_operation {
-                    Tooltip::simple(in_progress_tooltip(operation), cx)
+                    Tooltip::simple(in_progress_tooltip(operation, is_svn), cx)
                 } else {
                     tooltip(window, cx)
                 }
