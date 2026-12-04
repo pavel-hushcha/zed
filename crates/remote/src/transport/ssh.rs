@@ -1074,6 +1074,60 @@ impl SshRemoteConnection {
             return Ok(dst_path.into());
         }
 
+        // A dev build uploads the remote server that was built for it on this machine,
+        // unless the host already has that very binary.
+        if release_channel == ReleaseChannel::Dev
+            && !self.ssh_platform.os.is_windows()
+            && let Some(prebuilt) = super::prebuilt_dev_server(&self.ssh_platform).await
+        {
+            let fingerprint_path = format!("{}.fingerprint", dst_path.display(self.path_style()));
+            let fingerprint_on_server = self
+                .socket
+                .run_command(self.ssh_shell_kind, "cat", &[&fingerprint_path], false)
+                .await
+                .ok();
+            let is_current = binary_exists_on_server
+                && fingerprint_on_server.as_deref().map(str::trim)
+                    == Some(prebuilt.fingerprint.as_str());
+            if !is_current {
+                let tmp_path = paths::remote_server_dir_relative().join(
+                    RelPath::from_unix_str(&format!(
+                        "download-{}-{}",
+                        std::process::id(),
+                        prebuilt
+                            .path
+                            .file_name()
+                            .context("prebuilt remote server has no file name")?
+                            .to_string_lossy()
+                    ))
+                    .context("invalid prebuilt remote server name")?,
+                );
+                self.upload_local_server_binary(&prebuilt.path, &tmp_path, delegate, cx)
+                    .await
+                    .context("uploading the prebuilt remote server")?;
+                self.extract_server_binary(&dst_path, &tmp_path, delegate, cx)
+                    .await
+                    .context("installing the prebuilt remote server")?;
+
+                let shell_kind = ShellKind::Posix;
+                let script = format!(
+                    "printf %s {} > {}",
+                    shell_kind
+                        .try_quote(&prebuilt.fingerprint)
+                        .context("shell quoting")?,
+                    shell_kind
+                        .try_quote(&fingerprint_path)
+                        .context("shell quoting")?,
+                );
+                let args = shell_kind.args_for_shell(false, script);
+                self.socket
+                    .run_command(self.ssh_shell_kind, "sh", &args, false)
+                    .await
+                    .context("recording the remote server's fingerprint")?;
+            }
+            return Ok(dst_path.into());
+        }
+
         if binary_exists_on_server {
             return Ok(dst_path.into());
         }
@@ -1082,7 +1136,7 @@ impl SshRemoteConnection {
             ReleaseChannel::Nightly => Ok(None),
             ReleaseChannel::Dev => {
                 anyhow::bail!(
-                    "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
+                    "No remote server exists on the host at {:?}, and this is a dev build, which has none to download. Run script/install-dev-remote-server in the Zed checkout to build one for the host's platform, and it will be uploaded on the next connection.",
                     dst_path
                 )
             }
