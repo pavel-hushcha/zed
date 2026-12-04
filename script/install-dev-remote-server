@@ -34,6 +34,11 @@ if ! command -v cargo-zigbuild >/dev/null; then
 fi
 rustup target add "$triple"
 
+# Zed's release profile keeps debug info, which makes the server several times larger
+# than a published one. It only matters for symbolicating crashes, so leave it out to
+# keep uploads to hosts quick.
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
+
 RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static" cargo zigbuild \
     --release \
     --package remote_server \
