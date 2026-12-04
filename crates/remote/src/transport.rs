@@ -258,6 +258,46 @@ fn handle_rpc_messages_over_child_process_stdio(
     })
 }
 
+/// A remote server binary that was built on this machine for a dev build of Zed.
+struct PrebuiltDevServer {
+    path: std::path::PathBuf,
+    /// Changes whenever the binary is rebuilt, so that hosts with an older copy get the
+    /// new one.
+    fingerprint: String,
+}
+
+/// Dev builds have no published remote server to download. Instead of requiring one to be
+/// copied to every host by hand, they upload the binary found at
+/// `<data dir>/remote_servers/zed-remote-server-dev-<os>-<arch>` (optionally gzipped, with
+/// a `.gz` extension), which `script/install-dev-remote-server` builds.
+async fn prebuilt_dev_server(platform: &RemotePlatform) -> Option<PrebuiltDevServer> {
+    let name = format!(
+        "zed-remote-server-dev-{}-{}",
+        platform.os.as_str(),
+        platform.arch.as_str()
+    );
+    for file_name in [name.clone(), format!("{name}.gz")] {
+        let path = paths::remote_servers_dir().join(file_name);
+        let Ok(metadata) = smol::fs::metadata(&path).await else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|modified| modified.as_secs())
+            .unwrap_or_default();
+        return Some(PrebuiltDevServer {
+            path,
+            fingerprint: format!("{}-{modified}", metadata.len()),
+        });
+    }
+    None
+}
+
 #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
 async fn build_remote_server_from_source(
     platform: &crate::RemotePlatform,
