@@ -1074,8 +1074,16 @@ impl SshRemoteConnection {
             return Ok(dst_path.into());
         }
 
-        // A dev build uploads the remote server that was built for it on this machine,
-        // unless the host already has that very binary.
+        // A dev build uploads the remote server that was released with it, or built for it
+        // on this machine, unless the host already has that very binary.
+        if release_channel == ReleaseChannel::Dev && !self.ssh_platform.os.is_windows() {
+            // Without the released server, one that was put in place by hand still works.
+            super::download_released_dev_server(&self.ssh_platform, delegate, cx)
+                .await
+                .context("downloading the remote server released with this build")
+                .map_err(|error| log::error!("{error:#}"))
+                .ok();
+        }
         if release_channel == ReleaseChannel::Dev
             && !self.ssh_platform.os.is_windows()
             && let Some(prebuilt) = super::prebuilt_dev_server(&self.ssh_platform).await
