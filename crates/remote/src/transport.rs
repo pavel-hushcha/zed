@@ -272,6 +272,27 @@ struct PrebuiltDevServer {
 /// that a released build gets the matching server by itself.
 const DEV_REMOTE_SERVER_URL: Option<&str> = option_env!("ZED_DEV_REMOTE_SERVER_URL");
 
+const DEV_REMOTE_SERVER_PREFIX: &str = "zed-remote-server-dev-";
+
+/// The release that `url_template` downloads from, as it appears in file names. Release
+/// assets are at `.../releases/download/<release>/<file>`.
+fn dev_server_release(url_template: &str) -> Option<String> {
+    let release = url_template
+        .rsplit('/')
+        .nth(1)?
+        .chars()
+        .map(|character| {
+            // Dashes separate the parts of a file name, so a release can't contain any.
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    (!release.is_empty()).then_some(release)
+}
+
 /// The URL of the remote server released with this build, and the name it is kept under
 /// in `<data dir>/remote_servers`. The name includes the release, so that the server of
 /// another release is never mistaken for it.
@@ -280,23 +301,51 @@ fn released_dev_server(platform: &RemotePlatform) -> Option<(String, String)> {
     let os = platform.os.as_str();
     let arch = platform.arch.as_str();
     let url = template.replace("{os}", os).replace("{arch}", arch);
-    // Release assets are at `.../releases/download/<release>/<file>`.
-    let release = template
-        .rsplit('/')
-        .nth(1)?
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_') {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
+    let release = dev_server_release(template)?;
     Some((
         url,
-        format!("zed-remote-server-dev-{release}-{os}-{arch}.gz"),
+        format!("{DEV_REMOTE_SERVER_PREFIX}{release}-{os}-{arch}.gz"),
     ))
+}
+
+/// Whether a file in `remote_servers` is a remote server that was downloaded for a release
+/// other than `release`. Servers that were put there by hand have no release in their
+/// name (`zed-remote-server-dev-<os>-<arch>`), and are never stale.
+fn is_stale_released_dev_server(file_name: &str, release: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(DEV_REMOTE_SERVER_PREFIX) else {
+        return false;
+    };
+    let Some((first_part, _)) = rest.split_once('-') else {
+        return false;
+    };
+    let is_os = [RemoteOs::Linux, RemoteOs::MacOs, RemoteOs::Windows]
+        .iter()
+        .any(|os| os.as_str() == first_part);
+    !is_os && first_part != release
+}
+
+/// Deletes the remote servers that were downloaded for other releases than this build's.
+async fn delete_stale_released_dev_servers(directory: &std::path::Path, release: &str) {
+    use futures::StreamExt as _;
+
+    let Ok(mut entries) = smol::fs::read_dir(directory).await else {
+        return;
+    };
+    while let Some(entry) = entries.next().await {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if is_stale_released_dev_server(file_name, release) {
+            log::info!("deleting the remote server of another release: {file_name}");
+            if let Err(error) = smol::fs::remove_file(entry.path()).await {
+                log::warn!("failed to delete {file_name}: {error}");
+            }
+        }
+    }
 }
 
 /// Downloads the remote server released with this build, unless it's already there.
@@ -334,6 +383,11 @@ async fn download_released_dev_server(
     futures::AsyncWriteExt::flush(&mut file).await?;
     drop(file);
     smol::fs::rename(&temporary_path, &path).await?;
+
+    // The servers of earlier releases are of no use to this build.
+    if let Some(release) = DEV_REMOTE_SERVER_URL.and_then(dev_server_release) {
+        delete_stale_released_dev_servers(&directory, &release).await;
+    }
     Ok(())
 }
 
@@ -670,6 +724,48 @@ async fn which(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_released_dev_servers() {
+        let template = "https://github.com/someone/zed/releases/download/svn-2026.12.06/zed-remote-server-dev-{os}-{arch}.gz";
+        let release = dev_server_release(template).unwrap();
+        assert_eq!(release, "svn_2026.12.06");
+        assert_eq!(dev_server_release("not-a-url"), None);
+
+        // Only the servers that were downloaded for other releases are stale.
+        for (file_name, is_stale) in [
+            ("zed-remote-server-dev-svn_2026.12.05-linux-x86_64.gz", true),
+            (
+                "zed-remote-server-dev-svn_2026.12.05-macos-aarch64.gz",
+                true,
+            ),
+            (
+                "zed-remote-server-dev-svn_2026.12.05-linux-x86_64.gz.download",
+                true,
+            ),
+            (
+                "zed-remote-server-dev-svn_2026.12.06-linux-x86_64.gz",
+                false,
+            ),
+            (
+                "zed-remote-server-dev-svn_2026.12.06-linux-aarch64.gz",
+                false,
+            ),
+            // Put there by hand, or by `script/install-dev-remote-server`.
+            ("zed-remote-server-dev-linux-x86_64.gz", false),
+            ("zed-remote-server-dev-linux-x86_64", false),
+            ("zed-remote-server-dev-macos-aarch64.gz", false),
+            // What official builds download.
+            ("zed-remote-server-stable-1.31.0-linux-x86_64.gz", false),
+            ("something-else", false),
+        ] {
+            assert_eq!(
+                is_stale_released_dev_server(file_name, &release),
+                is_stale,
+                "{file_name}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_platform() {
