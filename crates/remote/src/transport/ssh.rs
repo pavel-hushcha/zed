@@ -1547,12 +1547,45 @@ impl SshRemoteConnection {
         log::debug!(
             "failed to upload file via SCP {src_path_display} -> {dest_path_str}: {stderr}",
         );
+
+        // Some hosts, like NAS devices and minimal containers, run an SSH server without a
+        // working SFTP or SCP service. A host that can run commands can still be sent a
+        // file on the standard input of one.
+        if !self.ssh_platform.os.is_windows() {
+            match self.upload_file_via_stdin(src_path, &dest_path_str).await {
+                Ok(()) => return Ok(()),
+                Err(error) => log::debug!(
+                    "failed to upload file via SSH {src_path_display} -> {dest_path_str}: {error:#}"
+                ),
+            }
+        }
+
         anyhow::bail!(
             "failed to upload file via STFP/SCP {} -> {}: {}",
             src_path_display,
             dest_path_str,
             stderr,
         );
+    }
+
+    async fn upload_file_via_stdin(&self, src_path: &Path, dest_path: &str) -> Result<()> {
+        log::debug!("using SSH standard input for file upload");
+        let contents = fs::read(src_path)
+            .await
+            .with_context(|| format!("failed to read {src_path:?}"))?;
+        let shell_kind = ShellKind::Posix;
+        let script = format!(
+            "cat > {}",
+            shell_kind.try_quote(dest_path).context("shell quoting")?
+        );
+        let command = self.socket.ssh_command(
+            self.ssh_shell_kind,
+            "sh",
+            &shell_kind.args_for_shell(false, script),
+            false,
+        );
+        command_output(command, Some(&contents)).await?;
+        Ok(())
     }
 
     async fn is_sftp_available() -> bool {
