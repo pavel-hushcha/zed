@@ -39,7 +39,7 @@ jobs:
     env:
       LC_ALL: C.UTF-8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install system libraries
         run: |
           ./script/linux
@@ -51,14 +51,30 @@ jobs:
     name: Linux x86_64 (client and remote server)
     runs-on: ubuntu-22.04
     timeout-minutes: 300
+    env:
+      # The same compiler that Zed's own release builds use. Its WebRTC dependency needs
+      # C++20 features that the compilers of Ubuntu 22.04 lack, while building on 22.04
+      # keeps the result usable there and on anything newer.
+      CC: clang-18
+      CXX: clang++-18
+      LLD: /usr/bin/ld.lld-18
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h /
       - name: Install system libraries
         run: ./script/linux
+      - name: Install clang 18
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18
+          # The bundle script calls the tool by its unversioned name.
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          clang-18 --version
       - name: Download the WASI SDK
         run: ./script/download-wasi-sdk
       - name: Build
@@ -85,7 +101,7 @@ jobs:
     steps:
       - name: Allow long paths
         run: git config --system core.longpaths true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build
         shell: pwsh
         run: cargo build --release --package zed --package cli
@@ -119,8 +135,8 @@ jobs:
       APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
       APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: "24"
       - name: Install the Metal toolchain
