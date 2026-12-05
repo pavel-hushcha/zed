@@ -83,12 +83,12 @@ jobs:
         # A dev build uploads `remote_servers/zed-remote-server-dev-<os>-<arch>.gz` from its
         # data directory to the hosts it connects to.
         run: cp target/zed-remote-server-linux-x86_64.gz zed-remote-server-dev-linux-x86_64.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zed-linux-x86_64
           path: target/release/zed-linux-x86_64.tar.gz
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zed-remote-server-dev-linux-x86_64
           path: zed-remote-server-dev-linux-x86_64.gz
@@ -114,7 +114,7 @@ jobs:
           Copy-Item target/release/zed.exe package/zed-dev/Zed.exe
           Copy-Item target/release/cli.exe package/zed-dev/bin/zed.exe
           Compress-Archive -Path package/zed-dev -DestinationPath zed-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zed-windows-x86_64
           path: zed-windows-x86_64.zip
@@ -145,7 +145,7 @@ jobs:
           xcodebuild -downloadComponent MetalToolchain
       - name: Build
         run: ./script/bundle-mac aarch64-apple-darwin
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: zed-macos-aarch64
           path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
@@ -159,7 +159,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
