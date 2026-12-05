@@ -30,6 +30,10 @@ env:
   # Zed's release profile keeps debug info, which the official builds upload to their
   # crash reporter. Leaving it out makes these builds much faster and smaller.
   CARGO_PROFILE_RELEASE_DEBUG: "false"
+  # Builds made for a tag download the remote server of their own release when they
+  # connect to a host, so it doesn't have to be installed by hand. `{os}` and `{arch}`
+  # are filled in by Zed with the host's platform.
+  ZED_DEV_REMOTE_SERVER_URL: "${{ startsWith(github.ref, 'refs/tags/') && format('https://github.com/{0}/releases/download/{1}/zed-remote-server-dev-{{os}}-{{arch}}.gz', github.repository, github.ref_name) || '' }}"
 
 jobs:
   test_svn:
