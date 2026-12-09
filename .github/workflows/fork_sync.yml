@@ -1,0 +1,191 @@
+# Keeps this fork current: once a week it moves the fork's commits on top of Zed's
+# `main`, checks that the result still works, and tags it. The tag starts `fork_build`,
+# which publishes the builds as a release.
+#
+# The fork's branch is not touched unless everything before that succeeded:
+#   * a conflict while rebasing stops the run and leaves the branch as it was;
+#   * so does a failure to compile on macOS or on Linux, or a failing Subversion test.
+# The rebased commits wait on the branch `fork-sync/candidate` while they are checked.
+# A failed run sends the usual notification from GitHub. Resolve the conflict by hand
+# (`git fetch upstream && git rebase upstream/main`), push, and the next run carries on.
+#
+# Setup, once: create a fine-grained personal access token for this repository with
+# read and write access to "Contents" and "Workflows", and save it as the repository
+# secret FORK_SYNC_TOKEN. The token GitHub gives a workflow by default cannot be used:
+# it may not push changes to workflow files, which arrive from Zed all the time, and a
+# tag pushed with it would not start `fork_build`.
+#
+# Scheduled runs use this file from the repository's default branch.
+name: fork_sync
+
+on:
+  schedule:
+    # Mondays at 03:17 UTC.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Tag the result, which builds and publishes a release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+env:
+  BRANCH: svn-support
+  CANDIDATE: fork-sync/candidate
+  UPSTREAM: https://github.com/zed-industries/zed.git
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rebase:
+    name: Rebase onto Zed's main
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.rebase.outputs.changed }}
+      before: ${{ steps.rebase.outputs.before }}
+      sha: ${{ steps.rebase.outputs.sha }}
+    steps:
+      - name: Check that the token is set up
+        env:
+          FORK_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
+        run: |
+          if [ -z "$FORK_SYNC_TOKEN" ]; then
+            echo "::error::The repository secret FORK_SYNC_TOKEN is missing. See the top of .github/workflows/fork_sync.yml."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.FORK_SYNC_TOKEN }}
+
+      - name: Rebase
+        id: rebase
+        run: |
+          # Rebased commits keep their author; commit them as that author as well.
+          git config user.name "$(git log -1 --format=%an)"
+          git config user.email "$(git log -1 --format=%ae)"
+
+          echo "before=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Zed's main has nothing new." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          new_commits=$(git rev-list --count HEAD..upstream/main)
+          if ! git rebase upstream/main; then
+            {
+              echo "### The fork's commits no longer apply to Zed's main"
+              echo
+              echo "Stopped at: $(git log -1 --format='%h %s' REBASE_HEAD 2>/dev/null)"
+              echo
+              echo "Files with conflicts:"
+              git diff --name-only --diff-filter=U | sed 's/^/- /'
+              echo
+              echo "Nothing was pushed. Rebase by hand, push, and run this workflow again."
+            } >> "$GITHUB_STEP_SUMMARY"
+            git rebase --abort
+            echo "::error::Rebasing onto Zed's main hit a conflict; see the run summary."
+            exit 1
+          fi
+
+          echo "Rebased onto $(git rev-parse --short upstream/main): $new_commits new commits from Zed." | tee -a "$GITHUB_STEP_SUMMARY"
+          git push --force origin "HEAD:refs/heads/$CANDIDATE"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+  check_macos:
+    name: Check on macOS
+    needs: rebase
+    if: needs.rebase.outputs.changed == 'true'
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.rebase.outputs.sha }}
+      - name: Install the Metal toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+      - name: Check that the editor compiles
+        run: cargo check --package zed --package cli
+
+  check_linux:
+    name: Check on Linux
+    needs: rebase
+    if: needs.rebase.outputs.changed == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    env:
+      LC_ALL: C.UTF-8
+      # The same compiler as in `fork_build`.
+      CC: clang-18
+      CXX: clang++-18
+      LLD: /usr/bin/ld.lld-18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.rebase.outputs.sha }}
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - name: Install system libraries
+        run: |
+          ./script/linux
+          sudo apt-get install -y subversion
+      - name: Install clang 18
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18
+      - name: Check that the editor and the remote server compile
+        run: cargo check --package zed --package cli --package remote_server
+      - name: Run the Subversion tests
+        run: cargo test -p git svn
+
+  publish:
+    name: Update the branch and tag a release
+    needs: [rebase, check_macos, check_linux]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      BEFORE: ${{ needs.rebase.outputs.before }}
+      SHA: ${{ needs.rebase.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.rebase.outputs.sha }}
+          token: ${{ secrets.FORK_SYNC_TOKEN }}
+      - name: Push the branch
+        run: |
+          # Refuses to overwrite anything pushed to the branch while this run was busy.
+          git push --force-with-lease="$BRANCH:$BEFORE" origin "$SHA:refs/heads/$BRANCH"
+          git push origin --delete "$CANDIDATE"
+      - name: Tag a release
+        if: github.event_name == 'schedule' || inputs.release
+        run: |
+          base="svn-$(date -u +%Y.%m.%d)"
+          tag="$base"
+          n=1
+          while git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; do
+            tag="$base.$n"
+            n=$((n + 1))
+          done
+          git tag "$tag" "$SHA"
+          git push origin "refs/tags/$tag"
+          echo "Tagged $tag; \`fork_build\` builds and publishes it." | tee -a "$GITHUB_STEP_SUMMARY"
