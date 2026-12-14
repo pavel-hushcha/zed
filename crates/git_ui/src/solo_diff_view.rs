@@ -7,7 +7,7 @@ use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
-    actions::{GoToHunk, GoToPreviousHunk},
+    actions::{GoToHunk, GoToPreviousHunk, OpenExcerpts},
     file_status_label_color,
 };
 use git::{
@@ -16,7 +16,8 @@ use git::{
 };
 use gpui::{
     Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
+    Focusable, HighlightStyle, IntoElement, Render, StyledText, Subscription, Task, WeakEntity,
+    Window,
 };
 use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
@@ -33,7 +34,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{ButtonLike, ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
 use util::{
     ResultExt as _,
     paths::{PathExt as _, PathStyle},
@@ -70,6 +71,17 @@ pub struct SoloDiffView {
 }
 
 impl SoloDiffView {
+    /// Opens the file itself, at the place of the cursor in the diff.
+    fn open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .read(cx)
+            .rhs_editor()
+            .clone()
+            .update(cx, |editor, cx| {
+                editor.open_excerpts(&OpenExcerpts, window, cx);
+            });
+    }
+
     pub fn open_or_focus(
         entry: GitStatusEntry,
         repository: Entity<Repository>,
@@ -798,12 +810,36 @@ impl Item for SoloDiffView {
     }
 
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<gpui::Font>)> {
+        // The path is drawn by `breadcrumb_prefix`, as a button that opens the file.
+        Some((
+            Vec::new(),
+            Some(
+                theme_settings::ThemeSettings::get_global(cx)
+                    .buffer_font
+                    .clone(),
+            ),
+        ))
+    }
+
+    fn breadcrumb_prefix(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let text: SharedString = self
             .repo_path
             .as_ref()
             .display(PathStyle::local())
             .into_owned()
             .into();
+
+        let buffer_font = &theme_settings::ThemeSettings::get_global(cx).buffer_font;
+        let mut text_style = window.text_style();
+        text_style.font_family = buffer_font.family.clone();
+        text_style.font_features = buffer_font.features.clone();
+        text_style.font_style = buffer_font.style;
+        text_style.font_weight = buffer_font.weight;
+        text_style.color = Color::Muted.color(cx);
 
         // When the git panel is set to convey status via label color rather
         // than an icon, tint the whole path like multibuffer headers do.
@@ -821,14 +857,16 @@ impl Item for SoloDiffView {
             ));
         }
 
-        Some((
-            vec![HighlightedText { text, highlights }],
-            Some(
-                theme_settings::ThemeSettings::get_global(cx)
-                    .buffer_font
-                    .clone(),
-            ),
-        ))
+        let focus_handle = self.editor.read(cx).rhs_editor().focus_handle(cx);
+        Some(
+            ButtonLike::new("solo-diff-open-file")
+                .child(StyledText::new(text).with_default_highlights(&text_style, highlights))
+                .tooltip(move |_window, cx| {
+                    Tooltip::for_action_in("Open File", &OpenExcerpts, &focus_handle, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.open_file(window, cx)))
+                .into_any_element(),
+        )
     }
 
     fn added_to_workspace(
@@ -1077,6 +1115,98 @@ mod tests {
             language_model::init(cx);
             editor::init(cx);
             crate::init(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_opens_its_file(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use git::status::StatusCode;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                "file.rs": "one\ntwo\nthree\n",
+            }),
+        )
+        .await;
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("file.rs", StatusCode::Modified.worktree())],
+        );
+        fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+            state
+                .head_contents
+                .insert(repo_path("file.rs"), "one\nthree\n".into());
+            state
+                .index_contents
+                .insert(repo_path("file.rs"), "one\nthree\n".into());
+        })
+        .expect("fake repository should exist");
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+        cx.run_until_parked();
+
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+        let entry = GitStatusEntry {
+            repo_path: repo_path("file.rs"),
+            status: StatusCode::Modified.worktree(),
+            staging: git::status::StageStatus::Unstaged,
+            diff_stat: None,
+        };
+        let workspace_handle = workspace.downgrade();
+        let view = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository,
+                    DiffBase::Head,
+                    workspace_handle,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("the diff should open");
+        cx.run_until_parked();
+
+        view.update_in(cx, |view, window, cx| {
+            // The path is not a breadcrumb any more, it is the button in front of them.
+            let (segments, _) = Item::breadcrumbs(view, cx).expect("breadcrumbs");
+            assert!(segments.is_empty());
+            assert!(view.breadcrumb_prefix(window, cx).is_some());
+            view.open_file(window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |workspace, cx| {
+            let active_item = workspace.active_item(cx).expect("an item is active");
+            let editor = active_item
+                .downcast::<Editor>()
+                .expect("the file should open in an editor of its own");
+            assert_eq!(editor.read(cx).text(cx), "one\ntwo\nthree\n");
+            assert!(editor.read(cx).buffer().read(cx).is_singleton());
         });
     }
 
