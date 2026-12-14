@@ -3218,6 +3218,12 @@ impl GitPanel {
         ));
     }
 
+    /// Whether every file a click acts on has a conflict.
+    fn selection_is_conflicted(&self) -> bool {
+        let entries = self.effective_status_entries();
+        !entries.is_empty() && entries.iter().all(|entry| entry.status.is_conflicted())
+    }
+
     fn open_selected_entry_on_click(
         &mut self,
         secondary: bool,
@@ -3233,6 +3239,15 @@ impl GitPanel {
             (GitPanelClickBehavior::FileDiff, true) => GitPanelClickBehavior::ProjectDiff,
             (GitPanelClickBehavior::ViewFile, false) => GitPanelClickBehavior::ViewFile,
             (GitPanelClickBehavior::ViewFile, true) => GitPanelClickBehavior::ProjectDiff,
+        };
+        // A file diff does not mark conflicts up, the file itself does: the sides
+        // are highlighted there and each can be taken with a button.
+        let action = if matches!(action, GitPanelClickBehavior::FileDiff)
+            && self.selection_is_conflicted()
+        {
+            GitPanelClickBehavior::ViewFile
+        } else {
+            action
         };
         match action {
             GitPanelClickBehavior::ProjectDiff => {
@@ -13369,6 +13384,87 @@ mod tests {
                 "partial.rs (Unstaged)".to_owned(),
                 "unstaged.rs (Unstaged)".to_owned(),
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_click_opens_conflicted_file_instead_of_its_diff(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git_panel
+                        .get_or_insert_default()
+                        .entry_primary_click_action = Some(GitPanelClickBehavior::FileDiff);
+                })
+            });
+        });
+
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "conflict.rs": "<<<<<<< ours\none\n=======\ntwo\n>>>>>>> theirs\n",
+                "modified.rs": "changed\n",
+            }),
+            &[],
+        )
+        .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                (
+                    "conflict.rs",
+                    UnmergedStatus {
+                        first_head: UnmergedStatusCode::Updated,
+                        second_head: UnmergedStatusCode::Updated,
+                    }
+                    .into(),
+                ),
+                ("modified.rs", StatusCode::Modified.worktree()),
+            ],
+        );
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            for path in ["conflict.rs", "modified.rs"] {
+                state
+                    .head_contents
+                    .insert(repo_path(path), "original\n".into());
+                state
+                    .index_contents
+                    .insert(repo_path(path), "original\n".into());
+            }
+        })
+        .expect("fake repository should exist");
+        settle_git_panel(&project, &panel, &mut cx).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+        });
+
+        let mut click = |path: &str, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.selected_entry = panel.entry_by_path(&repo_path(path));
+                assert!(panel.selected_entry.is_some(), "{path} should be listed");
+                panel.open_selected_entry_on_click(false, window, cx);
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_item(cx).expect("an item should open")
+            })
+        };
+
+        let conflicted = click("conflict.rs", &mut cx);
+        let editor = conflicted
+            .downcast::<Editor>()
+            .expect("a conflicted file should open in an editor of its own");
+        editor.read_with(&cx, |editor, cx| {
+            assert!(editor.buffer().read(cx).is_singleton());
+        });
+
+        let modified = click("modified.rs", &mut cx);
+        assert!(
+            modified.downcast::<SoloDiffView>().is_some(),
+            "any other file should still open as a file diff"
         );
     }
 
