@@ -463,6 +463,11 @@ fn run() -> Result<()> {
         }
     }
 
+    // Does not return when ssh started the CLI as the proxy of a `become_root`
+    // connection. Has to come first: the checks below would take such a start for
+    // an ordinary password prompt.
+    askpass::become_root_proxy::run_if_requested();
+
     // Must happen before clap — SSH invokes cli.exe directly as SSH_ASKPASS
     // and passes the socket path via env var to avoid argument parsing.
     if let Ok(socket) = std::env::var("ZED_ASKPASS_SOCKET") {
