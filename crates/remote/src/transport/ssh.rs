@@ -39,6 +39,8 @@ use util::{
     shell::ShellKind,
 };
 
+mod become_root;
+
 /// How long to wait for SSH to connect when no askpass prompt has opened.
 const SSH_CONNECTION_PROMPT_TIMEOUT: Duration = Duration::from_secs(17);
 
@@ -153,6 +155,8 @@ pub struct SshConnectionOptions {
 
     pub nickname: Option<String>,
     pub upload_binary_over_ssh: bool,
+    /// Log in as `username`, then work as root through `sudo`.
+    pub become_root: bool,
 }
 
 impl From<settings_content::SshConnection> for SshConnectionOptions {
@@ -165,6 +169,7 @@ impl From<settings_content::SshConnection> for SshConnectionOptions {
             args: Some(val.args),
             nickname: val.nickname,
             upload_binary_over_ssh: val.upload_binary_over_ssh.unwrap_or_default(),
+            become_root: val.become_root.unwrap_or_default(),
             port_forwards: val.port_forwards,
             connection_timeout: val.connection_timeout,
         }
@@ -812,6 +817,10 @@ impl SshRemoteConnection {
         let temp_dir = tempfile::Builder::new()
             .prefix("zed-ssh-session")
             .tempdir()?;
+
+        if connection_options.become_root {
+            become_root::prepare(&connection_options).await?;
+        }
 
         // On non-Windows, check if the user already has an active ControlMaster
         // session for this host. If so, reuse it instead of prompting for auth.
@@ -2133,6 +2142,7 @@ impl SshConnectionOptions {
             password: None,
             nickname: None,
             upload_binary_over_ssh: false,
+            become_root: false,
             connection_timeout: None,
         })
     }
@@ -2143,16 +2153,29 @@ impl SshConnectionOptions {
     /// an option when it begins with `-`.
     fn ssh_destination_args(&self) -> Vec<String> {
         let mut args = Vec::new();
-        if let Some(username) = &self.username {
+        if let Some(username) = self.remote_username() {
             args.push("-l".to_string());
-            args.push(username.clone());
+            args.push(username.to_string());
         }
         args.push("--".to_string());
         args.push(self.host.to_string());
         args
     }
 
+    /// The user the connection is made as, which is not the user that logs in
+    /// when the connection becomes root.
+    fn remote_username(&self) -> Option<&str> {
+        if self.become_root {
+            Some("root")
+        } else {
+            self.username.as_deref()
+        }
+    }
+
     pub fn additional_args_for_scp(&self) -> Vec<String> {
+        if self.become_root {
+            return become_root::ssh_args(self);
+        }
         self.args.iter().flatten().cloned().collect::<Vec<String>>()
     }
 
@@ -2193,7 +2216,7 @@ impl SshConnectionOptions {
     }
 
     fn scp_destination(&self) -> String {
-        if let Some(username) = &self.username {
+        if let Some(username) = self.remote_username() {
             format!("{}@{}", username, self.host.to_bracketed_string())
         } else {
             self.host.to_string()
