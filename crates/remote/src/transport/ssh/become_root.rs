@@ -394,6 +394,27 @@ mod tests {
     }
 
     #[test]
+    fn test_connections_stored_before_the_option_existed_are_still_read() {
+        let mut stored = serde_json::to_value(SshConnectionOptions {
+            host: "devbox".into(),
+            username: Some("root".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            stored
+                .as_object_mut()
+                .unwrap()
+                .remove("become_root")
+                .is_some()
+        );
+
+        let options: SshConnectionOptions = serde_json::from_value(stored).unwrap();
+        assert!(!options.become_root);
+        assert_eq!(options.username.as_deref(), Some("root"));
+    }
+
+    #[test]
     fn test_quote() {
         assert_eq!(quote("plain"), "'plain'");
         assert_eq!(quote("it's"), "'it'\\''s'");
