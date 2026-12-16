@@ -156,6 +156,10 @@ pub struct SshConnectionOptions {
     pub nickname: Option<String>,
     pub upload_binary_over_ssh: bool,
     /// Log in as `username`, then work as root through `sudo`.
+    ///
+    /// Connections are stored as JSON, with the threads of the agent panel for
+    /// one, and what was stored before this option existed has to stay readable.
+    #[serde(default)]
     pub become_root: bool,
 }
 
