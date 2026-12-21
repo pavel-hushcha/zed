@@ -5,6 +5,7 @@ mod remote;
 pub mod repository;
 pub mod stash;
 pub mod status;
+pub mod svn;
 
 pub use crate::hosting_provider::*;
 pub use crate::remote::*;
@@ -17,6 +18,7 @@ use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 pub const DOT_GIT: &str = ".git";
+pub const DOT_SVN: &str = ".svn";
 pub const GITIGNORE: &str = ".gitignore";
 pub const FSMONITOR_DAEMON: &str = "fsmonitor--daemon";
 pub const LFS_DIR: &str = "lfs";
@@ -109,6 +111,8 @@ actions!(
         PullRebase,
         /// Fetches changes from the remote repository.
         Fetch,
+        /// Cleans up a Subversion working copy after an interrupted operation.
+        SvnCleanup,
         /// Fetches changes from a specific remote.
         FetchFrom,
         /// Creates a new commit with staged changes.
@@ -251,8 +255,11 @@ impl Oid {
         self.as_bytes().iter().all(|byte| *byte == 0)
     }
 
-    /// Returns this [`Oid`] as a short SHA.
+    /// Returns this [`Oid`] as a short SHA, or as `r<revision>` for Subversion revisions.
     pub fn display_short(&self) -> String {
+        if let Some(revision) = self.svn_revision() {
+            return format!("r{revision}");
+        }
         self.hex_string(SHORT_SHA_LENGTH)
     }
 
