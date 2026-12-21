@@ -1,4 +1,7 @@
 mod branch_mode;
+mod conflict_click;
+mod repository_list;
+mod svn;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -1378,6 +1381,7 @@ pub struct GitPanel {
     change_entries: Vec<GitStatusEntry>,
     /// Diff editors look up a file's entry for every header they draw.
     change_entry_indices: HashMap<RepoPath, usize>,
+    repository_list: repository_list::RepositoryListState,
 }
 
 /// The layout of the commit editor within the Git panel
@@ -1757,6 +1761,7 @@ impl GitPanel {
                     CommitEditorLayout::Embedded
                 },
                 commit_editor_toggled: commit_editor_was_serialized,
+                repository_list: Default::default(),
                 conflicted_count: 0,
                 conflicted_staged_count: 0,
                 add_coauthors: true,
@@ -1827,6 +1832,7 @@ impl GitPanel {
                 change_entry_indices: HashMap::default(),
             };
 
+            this.restore_repository_list(cx);
             this.schedule_update(window, cx);
             this
         })
@@ -3213,6 +3219,7 @@ impl GitPanel {
             (GitPanelClickBehavior::ViewFile, false) => GitPanelClickBehavior::ViewFile,
             (GitPanelClickBehavior::ViewFile, true) => GitPanelClickBehavior::ProjectDiff,
         };
+        let action = self.click_behavior_for_selection(action);
         match action {
             GitPanelClickBehavior::ProjectDiff => {
                 self.open_diff(&Default::default(), window, cx);
@@ -6806,10 +6813,18 @@ impl GitPanel {
         };
 
         let is_push = matches!(action, RemoteAction::Push(_, _));
+        let is_svn = self
+            .active_repository
+            .as_ref()
+            .is_some_and(|repository| repository.read(cx).is_svn());
         let git_panel = cx.weak_entity();
 
         workspace.update(cx, |workspace, cx| {
-            let SuccessMessage { message, style } = remote_output::format_output(&action, info);
+            let SuccessMessage { message, style } = if is_svn {
+                remote_output::format_svn_output(info)
+            } else {
+                remote_output::format_output(&action, info)
+            };
             let workspace_weak = cx.weak_entity();
             let operation = action.name();
 
@@ -7448,7 +7463,9 @@ impl GitPanel {
         menu_key_context: Option<KeyContext>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let branch = self.active_repository.as_ref()?.read(cx).branch.clone();
+        let repository = self.active_repository.as_ref()?.read(cx);
+        let branch = repository.branch.clone();
+        let is_svn = repository.is_svn();
         if !self.can_push_and_pull(cx) {
             return None;
         }
@@ -7463,6 +7480,7 @@ impl GitPanel {
                         &branch,
                         keybinding_target,
                         menu_key_context,
+                        is_svn,
                         self.pending_remote_operation,
                         self.remote_action_menu_handle.clone(),
                     ))
@@ -7787,6 +7805,7 @@ impl GitPanel {
         let active_repository = self.active_repository.as_ref()?;
         let branch = active_repository.read(cx).branch.as_ref()?;
         let commit = branch.most_recent_commit.as_ref()?.clone();
+        let is_svn = active_repository.read(cx).is_svn();
         let workspace = self.workspace.clone();
         let this = cx.entity();
 
@@ -7865,20 +7884,25 @@ impl GitPanel {
                                     ),
                             )
                         })
-                        .child(
-                            IconButton::new("git-graph-button", IconName::GitGraph)
-                                .icon_size(IconSize::Small)
-                                .tooltip(|_window, cx| {
-                                    Tooltip::for_action(
-                                        "Open Git Graph",
-                                        &crate::git_graph::Open,
-                                        cx,
-                                    )
-                                })
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
-                                }),
-                        ),
+                        .when(!is_svn, |this| {
+                            this.child(
+                                IconButton::new("git-graph-button", IconName::GitGraph)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(|_window, cx| {
+                                        Tooltip::for_action(
+                                            "Open Git Graph",
+                                            &crate::git_graph::Open,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            crate::git_graph::Open.boxed_clone(),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                        }),
                 ),
         )
     }
@@ -10298,6 +10322,7 @@ impl Render for GitPanel {
                     .child(self.render_tab_bar(cx))
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
+                            .children(self.render_repository_list(cx))
                             .children(self.render_changes_header(window, cx))
                             .when(!self.commit_editor_layout.is_expanded(), |this| {
                                 this.map(|this| {
@@ -10985,6 +11010,8 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod fork;
+
     use editor::SplittableEditor;
     use git::{
         repository::repo_path,

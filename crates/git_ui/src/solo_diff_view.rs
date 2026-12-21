@@ -56,6 +56,8 @@ struct LoadDiffTask {
     _task: Task<()>,
 }
 
+mod path_button;
+
 pub struct SoloDiffView {
     repository: Entity<Repository>,
     repository_id: RepositoryId,
@@ -798,37 +800,16 @@ impl Item for SoloDiffView {
     }
 
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<gpui::Font>)> {
-        let text: SharedString = self
-            .repo_path
-            .as_ref()
-            .display(PathStyle::local())
-            .into_owned()
-            .into();
+        // The path is drawn by `breadcrumb_prefix`, as a button that opens the file.
+        Some((Vec::new(), Some(path_button::font(cx))))
+    }
 
-        // When the git panel is set to convey status via label color rather
-        // than an icon, tint the whole path like multibuffer headers do.
-        let mut highlights = Vec::new();
-        if GitPanelSettings::get_global(cx).status_style == StatusStyle::LabelColor
-            && let Some(status) = self
-                .repository
-                .read(cx)
-                .status_for_path(&self.repo_path)
-                .map(|entry| entry.status)
-        {
-            highlights.push((
-                0..text.len(),
-                HighlightStyle::color(file_status_label_color(Some(status)).color(cx)),
-            ));
-        }
-
-        Some((
-            vec![HighlightedText { text, highlights }],
-            Some(
-                theme_settings::ThemeSettings::get_global(cx)
-                    .buffer_font
-                    .clone(),
-            ),
-        ))
+    fn breadcrumb_prefix(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        Some(self.render_path_button(window, cx))
     }
 
     fn added_to_workspace(
@@ -1029,6 +1010,8 @@ struct SoloDiffButtonStates {
 
 #[cfg(test)]
 mod tests {
+    mod fork;
+
     use super::*;
     use gpui::TestAppContext;
     use multi_buffer::MultiBufferRow;
