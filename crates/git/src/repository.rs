@@ -143,6 +143,24 @@ pub struct CommitDataReader {
 }
 
 impl CommitDataReader {
+    /// Creates a reader that answers each request by awaiting `resolve`.
+    pub(crate) fn new<F, R>(executor: &BackgroundExecutor, resolve: R) -> Self
+    where
+        R: 'static + Send + Fn(Oid) -> F,
+        F: Future<Output = Result<CommitData>> + Send,
+    {
+        let (request_tx, request_rx) = async_channel::bounded::<CommitDataRequest>(64);
+        let task = executor.spawn(async move {
+            while let Ok(CommitDataRequest { sha, response_tx }) = request_rx.recv().await {
+                response_tx.send(resolve(sha).await).ok();
+            }
+        });
+        Self {
+            request_tx,
+            _task: task,
+        }
+    }
+
     pub async fn read(&self, sha: Oid) -> Result<CommitData> {
         let (response_tx, response_rx) = oneshot::channel();
         self.request_tx
@@ -1140,6 +1158,12 @@ pub trait GitRepository: Send + Sync {
     fn delete_ref(&self, ref_name: String) -> BoxFuture<'_, Result<()>>;
 
     fn repair_worktrees(&self) -> BoxFuture<'_, Result<()>>;
+
+    /// Recovers a Subversion working copy from an interrupted operation, releasing the
+    /// locks it left behind.
+    fn svn_cleanup(&self) -> BoxFuture<'_, Result<()>> {
+        async move { anyhow::bail!("Only Subversion working copies can be cleaned up") }.boxed()
+    }
 
     fn set_trusted(&self, trusted: bool);
     fn is_trusted(&self) -> bool;
