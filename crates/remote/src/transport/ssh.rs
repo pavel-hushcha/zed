@@ -42,6 +42,10 @@ use util::{
     shell::ShellKind,
 };
 
+mod become_root;
+mod dev_server;
+mod stdin_upload;
+
 /// How long to wait for SSH to connect when no askpass prompt has opened.
 const SSH_CONNECTION_PROMPT_TIMEOUT: Duration = Duration::from_secs(17);
 
@@ -178,6 +182,12 @@ pub struct SshConnectionOptions {
 
     pub nickname: Option<String>,
     pub upload_binary_over_ssh: bool,
+    /// Log in as `username`, then work as root through `sudo`.
+    ///
+    /// Connections are stored as JSON, with the threads of the agent panel for
+    /// one, and what was stored before this option existed has to stay readable.
+    #[serde(default)]
+    pub become_root: bool,
 }
 
 impl From<settings_content::SshConnection> for SshConnectionOptions {
@@ -190,6 +200,7 @@ impl From<settings_content::SshConnection> for SshConnectionOptions {
             args: Some(val.args),
             nickname: val.nickname,
             upload_binary_over_ssh: val.upload_binary_over_ssh.unwrap_or_default(),
+            become_root: val.become_root.unwrap_or_default(),
             port_forwards: val.port_forwards,
             connection_timeout: val.connection_timeout,
         }
@@ -882,6 +893,10 @@ impl SshRemoteConnection {
             .prefix("zed-ssh-session")
             .tempdir()?;
 
+        if connection_options.become_root {
+            become_root::prepare(&connection_options).await?;
+        }
+
         // On non-Windows, check if the user already has an active ControlMaster
         // session for this host. If so, reuse it instead of prompting for auth.
         #[cfg(not(windows))]
@@ -1140,6 +1155,19 @@ impl SshRemoteConnection {
                 .await?;
             self.extract_server_binary(&dst_path, &tmp_path, delegate, cx)
                 .await?;
+            return Ok(dst_path.into());
+        }
+
+        if self
+            .use_dev_server(
+                release_channel,
+                binary_exists_on_server,
+                &dst_path,
+                delegate,
+                cx,
+            )
+            .await?
+        {
             return Ok(dst_path.into());
         }
 
@@ -1549,6 +1577,14 @@ impl SshRemoteConnection {
         log::debug!(
             "failed to upload file via SCP {src_path_display} -> {dest_path_str}: {stderr}",
         );
+
+        if self
+            .upload_file_via_stdin(src_path, &dest_path_str, &src_path_display)
+            .await
+        {
+            return Ok(());
+        }
+
         anyhow::bail!(
             "failed to upload file via STFP/SCP {} -> {}: {}",
             src_path_display,
@@ -2094,6 +2130,7 @@ impl SshConnectionOptions {
             password: None,
             nickname: None,
             upload_binary_over_ssh: false,
+            become_root: false,
             connection_timeout: None,
         })
     }
@@ -2104,9 +2141,9 @@ impl SshConnectionOptions {
     /// an option when it begins with `-`.
     fn ssh_destination_args(&self) -> Vec<String> {
         let mut args = Vec::new();
-        if let Some(username) = &self.username {
+        if let Some(username) = self.remote_username() {
             args.push("-l".to_string());
-            args.push(username.clone());
+            args.push(username.to_string());
         }
         args.push("--".to_string());
         args.push(self.host.to_string());
@@ -2114,6 +2151,9 @@ impl SshConnectionOptions {
     }
 
     pub fn additional_args_for_scp(&self) -> Vec<String> {
+        if self.become_root {
+            return become_root::ssh_args(self);
+        }
         self.args.iter().flatten().cloned().collect::<Vec<String>>()
     }
 
@@ -2154,7 +2194,7 @@ impl SshConnectionOptions {
     }
 
     fn scp_destination(&self) -> String {
-        if let Some(username) = &self.username {
+        if let Some(username) = self.remote_username() {
             format!("{}@{}", username, self.host.to_bracketed_string())
         } else {
             self.host.to_string()
