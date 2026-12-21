@@ -1,0 +1,96 @@
+//! Tests of what this fork adds to the file diff. They live apart from the
+//! view's own tests so that changes to those do not collide with them.
+
+use super::*;
+
+#[gpui::test]
+async fn test_solo_diff_view_opens_its_file(cx: &mut TestAppContext) {
+    use git::repository::repo_path;
+    use git::status::StatusCode;
+    use std::path::Path;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    init_test(cx);
+    let fs = project::FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/project"),
+        serde_json::json!({
+            ".git": {},
+            "file.rs": "one\ntwo\nthree\n",
+        }),
+    )
+    .await;
+    fs.set_status_for_repo(
+        Path::new(path!("/project/.git")),
+        &[("file.rs", StatusCode::Modified.worktree())],
+    );
+    fs.with_git_state(Path::new(path!("/project/.git")), true, |state| {
+        state
+            .head_contents
+            .insert(repo_path("file.rs"), "one\nthree\n".into());
+        state
+            .index_contents
+            .insert(repo_path("file.rs"), "one\nthree\n".into());
+    })
+    .expect("fake repository should exist");
+
+    let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    cx.read(|cx| {
+        project
+            .read(cx)
+            .worktrees(cx)
+            .next()
+            .unwrap()
+            .read(cx)
+            .as_local()
+            .unwrap()
+            .scan_complete()
+    })
+    .await;
+    cx.run_until_parked();
+
+    let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
+    let entry = GitStatusEntry {
+        repo_path: repo_path("file.rs"),
+        status: StatusCode::Modified.worktree(),
+        staging: git::status::StageStatus::Unstaged,
+        diff_stat: None,
+    };
+    let workspace_handle = workspace.downgrade();
+    let view = cx
+        .update(|window, cx| {
+            SoloDiffView::open_or_focus(
+                entry,
+                repository,
+                DiffBase::Head,
+                workspace_handle,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("the diff should open");
+    cx.run_until_parked();
+
+    view.update_in(cx, |view, window, cx| {
+        // The path is not a breadcrumb any more, it is the button in front of them.
+        let (segments, _) = Item::breadcrumbs(view, cx).expect("breadcrumbs");
+        assert!(segments.is_empty());
+        assert!(view.breadcrumb_prefix(window, cx).is_some());
+        view.open_file(window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(cx, |workspace, cx| {
+        let active_item = workspace.active_item(cx).expect("an item is active");
+        let editor = active_item
+            .downcast::<Editor>()
+            .expect("the file should open in an editor of its own");
+        assert_eq!(editor.read(cx).text(cx), "one\ntwo\nthree\n");
+        assert!(editor.read(cx).buffer().read(cx).is_singleton());
+    });
+}
