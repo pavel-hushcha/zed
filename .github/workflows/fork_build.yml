@@ -1,0 +1,178 @@
+# Builds this fork for the platforms it is used on. This is separate from Zed's own
+# release workflows, which need the Zed team's runners and secrets.
+#
+# It runs when a tag starting with `svn-` is pushed, and can also be started by hand
+# from the Actions tab (for that, this file has to be on the repository's default
+# branch). Every run uploads its builds as artifacts; a tag also publishes them as a
+# GitHub release.
+#
+# The client and the remote server of one run are built from the same commit. Dev
+# builds do not check versions against each other, so always use them together.
+name: fork_build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "svn-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: "1"
+  # Zed's release profile keeps debug info, which the official builds upload to their
+  # crash reporter. Leaving it out makes these builds much faster and smaller.
+  CARGO_PROFILE_RELEASE_DEBUG: "false"
+  # Builds made for a tag download the remote server of their own release when they
+  # connect to a host, so it doesn't have to be installed by hand. `{os}` and `{arch}`
+  # are filled in by Zed with the host's platform.
+  ZED_DEV_REMOTE_SERVER_URL: "${{ startsWith(github.ref, 'refs/tags/') && format('https://github.com/{0}/releases/download/{1}/zed-remote-server-dev-{{os}}-{{arch}}.gz', github.repository, github.ref_name) || '' }}"
+
+jobs:
+  test_svn:
+    name: Test Subversion support
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install system libraries
+        run: |
+          ./script/linux
+          sudo apt-get install -y subversion
+      - name: Run the Subversion tests
+        run: cargo test -p git svn
+
+  linux:
+    name: Linux x86_64 (client and remote server)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      # The same compiler that Zed's own release builds use. Its WebRTC dependency needs
+      # C++20 features that the compilers of Ubuntu 22.04 lack, while building on 22.04
+      # keeps the result usable there and on anything newer.
+      CC: clang-18
+      CXX: clang++-18
+      LLD: /usr/bin/ld.lld-18
+    steps:
+      - uses: actions/checkout@v5
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install system libraries
+        run: ./script/linux
+      - name: Install clang 18
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm-18.list
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18
+          # The bundle script calls the tool by its unversioned name.
+          sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
+          clang-18 --version
+      - name: Download the WASI SDK
+        run: ./script/download-wasi-sdk
+      - name: Build
+        run: ./script/bundle-linux --skip-sentry
+      - name: Name the remote server the way dev builds look for it
+        # A dev build uploads `remote_servers/zed-remote-server-dev-<os>-<arch>.gz` from its
+        # data directory to the hosts it connects to.
+        run: cp target/zed-remote-server-linux-x86_64.gz zed-remote-server-dev-linux-x86_64.gz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zed-linux-x86_64
+          path: target/release/zed-linux-x86_64.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zed-remote-server-dev-linux-x86_64
+          path: zed-remote-server-dev-linux-x86_64.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64 (client)
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Allow long paths
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@v5
+      - name: Build
+        shell: pwsh
+        run: cargo build --release --package zed --package cli
+      # The build is not signed, so Windows SmartScreen asks for confirmation the first
+      # time it runs ("More info", then "Run anyway").
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path package/zed-dev/bin | Out-Null
+          Copy-Item target/release/zed.exe package/zed-dev/Zed.exe
+          Copy-Item target/release/cli.exe package/zed-dev/bin/zed.exe
+          Compress-Archive -Path package/zed-dev -DestinationPath zed-windows-x86_64.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zed-windows-x86_64
+          path: zed-windows-x86_64.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS arm64 (client)
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      # Optional. With a Developer ID certificate and a notarization key in the
+      # repository's secrets, the app is signed and notarized. Without them it gets a
+      # local signature, and macOS blocks it after a download until the quarantine
+      # attribute is removed: xattr -dr com.apple.quarantine "/Applications/Zed Dev.app"
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_NOTARIZATION_KEY: ${{ secrets.APPLE_NOTARIZATION_KEY }}
+      APPLE_NOTARIZATION_KEY_ID: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
+      APPLE_NOTARIZATION_ISSUER_ID: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Install the Metal toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+      - name: Build
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zed-macos-aarch64
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
+
+  release:
+    name: Publish a release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test_svn, linux, windows, macos]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l artifacts
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Built from $GITHUB_SHA. Use the client and the remote server from this release together."
