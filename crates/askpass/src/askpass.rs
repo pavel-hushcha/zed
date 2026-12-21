@@ -1,3 +1,4 @@
+pub mod become_root_proxy;
 mod encrypted_password;
 
 pub use encrypted_password::{EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
@@ -467,6 +468,15 @@ fn connect_and_write_prompt(socket: &str, mut buffer: Vec<u8>) {
         eprintln!("Error writing to stdout: {}", err);
         exit(1);
     }
+}
+
+/// The program that stands in for Zed when another program has to run it: Zed
+/// itself, or its CLI where that was set with `set_askpass_program`.
+pub fn askpass_program() -> Result<std::path::PathBuf> {
+    if let Some(program) = ASKPASS_PROGRAM.get() {
+        return Ok(program.clone());
+    }
+    std::env::current_exe().context("Failed to determine current zed executable path.")
 }
 
 pub fn set_askpass_program(path: std::path::PathBuf) {

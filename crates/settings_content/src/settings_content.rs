@@ -1635,6 +1635,11 @@ pub struct SshConnection {
     // and then upload it over the SSH connection. Useful if your SSH server has
     // limited outbound internet access.
     pub upload_binary_over_ssh: Option<bool>,
+    /// Log in as `username` and then work as root through `sudo`, for hosts
+    /// where root itself may not log in. Zed asks for the password of
+    /// `username` on every connection and uses it for both steps. On the first
+    /// connection it adds a key of its own to `~/.zed_root_keys` on the host.
+    pub become_root: Option<bool>,
 
     pub port_forwards: Option<Vec<SshPortForwardOption>>,
     /// Timeout in seconds for SSH connection and downloading the remote server binary.

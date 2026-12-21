@@ -223,6 +223,9 @@ fn main() {
     #[cfg(unix)]
     util::prevent_root_execution();
 
+    // Does not return when ssh started Zed as the proxy of a `become_root` connection.
+    askpass::become_root_proxy::run_if_requested();
+
     let args = Args::parse();
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
