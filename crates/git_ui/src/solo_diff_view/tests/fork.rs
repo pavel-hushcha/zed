@@ -2,6 +2,7 @@
 //! view's own tests so that changes to those do not collide with them.
 
 use super::*;
+use gpui::UpdateGlobal as _;
 
 #[gpui::test]
 async fn test_solo_diff_view_opens_its_file(cx: &mut TestAppContext) {
@@ -198,4 +199,65 @@ async fn test_solo_diff_view_saves_edits(cx: &mut TestAppContext) {
         "zero\none\ntwo\nthree\n"
     );
     view.read_with(cx, |view, cx| assert!(!Item::is_dirty(view, cx)));
+
+    // With autosave after a delay, an edit is written without being asked for.
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.autosave = Some(settings::AutosaveSetting::AfterDelay {
+                    milliseconds: 500.into(),
+                });
+            })
+        });
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "minus one\n")], None, cx)
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(600));
+    cx.run_until_parked();
+    assert_eq!(
+        fs::Fs::load(fs.as_ref(), Path::new(path!("/project/file.rs")))
+            .await
+            .unwrap(),
+        "minus one\nzero\none\ntwo\nthree\n"
+    );
+
+    // The file changes on disk under an unsaved edit, as when an agent writes
+    // to it. Discarding the edit takes what is on disk.
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.autosave = Some(settings::AutosaveSetting::Off);
+            })
+        });
+    });
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "mine\n")], None, cx));
+    fs::Fs::save(
+        fs.as_ref(),
+        Path::new(path!("/project/file.rs")),
+        &"theirs\n".into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(
+            Item::has_conflict(view, cx),
+            "the view should report the conflict"
+        );
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.reload(project.clone(), window, cx)
+    })
+    .await
+    .expect("reloading should succeed");
+    cx.run_until_parked();
+    buffer.read_with(cx, |buffer, _| assert_eq!(buffer.text(), "theirs\n"));
+    view.read_with(cx, |view, cx| {
+        assert!(!Item::is_dirty(view, cx));
+        assert!(!Item::has_conflict(view, cx));
+    });
 }

@@ -56,6 +56,7 @@ struct LoadDiffTask {
     _task: Task<()>,
 }
 
+mod editing;
 mod path_button;
 
 pub struct SoloDiffView {
@@ -241,6 +242,7 @@ impl SoloDiffView {
         });
 
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
+        Self::forward_edit_events(&editor, cx);
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
@@ -837,6 +839,16 @@ impl Item for SoloDiffView {
 
     fn has_deleted_file(&self, cx: &App) -> bool {
         self.editor.read(cx).has_deleted_file(cx)
+    }
+
+    // Answering "Discard Edits" when the file changed on disk reloads the view.
+    fn reload(
+        &mut self,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.editor.reload(project, window, cx)
     }
 
     fn can_save(&self, cx: &App) -> bool {
