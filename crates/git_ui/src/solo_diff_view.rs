@@ -825,6 +825,20 @@ impl Item for SoloDiffView {
         });
     }
 
+    // Without these the view never looks edited: no mark on its tab, no autosave,
+    // nothing saved by "save all", and no question when it is closed.
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor.read(cx).is_dirty(cx)
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.editor.read(cx).has_conflict(cx)
+    }
+
+    fn has_deleted_file(&self, cx: &App) -> bool {
+        self.editor.read(cx).has_deleted_file(cx)
+    }
+
     fn can_save(&self, cx: &App) -> bool {
         self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
     }
