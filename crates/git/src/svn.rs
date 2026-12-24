@@ -12,6 +12,7 @@
 //! changes.
 
 mod branches;
+mod credentials;
 mod oid;
 mod stash;
 
@@ -31,12 +32,11 @@ use crate::status::{
 };
 use crate::{DOT_GIT, DOT_SVN, Oid, RunHook};
 use anyhow::{Context as _, Result, anyhow, bail};
-use askpass::IKnowWhatIAmDoingAndIHaveReadTheDocs;
 use async_channel::Sender;
 use branches::{BranchLocation, ListedBranch};
 use collections::{HashMap, HashSet};
+use futures::FutureExt as _;
 use futures::future::{BoxFuture, Either, Shared};
-use futures::{AsyncWriteExt as _, FutureExt as _};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, SharedString, Task};
 use parking_lot::Mutex;
@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use text::LineEnding;
 use util::ResultExt as _;
-use util::command::{Stdio, new_command};
+use util::command::new_command;
 
 /// The changelist that holds unstaged files. TortoiseSVN leaves files in a changelist with
 /// this name out of commits by default, so it also works outside of Zed.
@@ -537,10 +537,14 @@ impl SvnBinary {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.command(args)
-            .output()
+        // Commands that ask the server work with the credentials Subversion keeps, or
+        // those remembered from a command that could ask for them.
+        let args = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_os_string())
+            .collect();
+        self.run_with_credentials(args, None, &HashMap::default())
             .await
-            .with_context(|| format!("failed to run {:?}", self.path))
     }
 
     async fn output_with_args(
@@ -557,7 +561,7 @@ impl SvnBinary {
         S: AsRef<OsStr>,
     {
         let output = self.output(args).await?;
-        check_output(&output)?;
+        credentials::check_output(&output)?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
@@ -568,69 +572,6 @@ impl SvnBinary {
     ) -> Result<String> {
         self.run(args.into_iter().chain(targets)).await
     }
-
-    /// Runs a command that talks to the server, asking for credentials when Subversion
-    /// doesn't have any cached and retrying once with them. Without an askpass delegate
-    /// (a background fetch), it never prompts and returns the first attempt's output.
-    async fn run_with_credentials(
-        &self,
-        args: Vec<OsString>,
-        askpass: Option<&AskPassDelegate>,
-        env: &HashMap<String, String>,
-    ) -> Result<Output> {
-        let output = self
-            .command(&args)
-            .envs(env.iter())
-            .output()
-            .await
-            .with_context(|| format!("failed to run {:?}", self.path))?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if output.status.success()
-            || !AUTHENTICATION_ERRORS
-                .iter()
-                .any(|error| stderr.contains(error))
-        {
-            return Ok(output);
-        }
-        let Some(askpass) = askpass else {
-            return Ok(output);
-        };
-
-        let server = self
-            .run(["info", "--show-item", "repos-root-url"])
-            .await
-            .map(|url| url.trim().to_string())
-            .unwrap_or_else(|_| "the Subversion server".to_string());
-        let username = ask_for_credential(askpass, format!("Username for {server}:")).await?;
-        let password = ask_for_credential(askpass, format!("Password for '{username}':")).await?;
-
-        let mut command = self.command(&args);
-        command
-            .envs(env.iter())
-            .arg("--username")
-            .arg(&username)
-            .arg("--password-from-stdin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("failed to run {:?}", self.path))?;
-        let mut stdin = child.stdin.take().context("svn has no stdin")?;
-        stdin.write_all(password.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await?;
-        drop(stdin);
-        Ok(child.output().await?)
-    }
-}
-
-async fn ask_for_credential(askpass: &AskPassDelegate, prompt: String) -> Result<String> {
-    let credential = askpass
-        .ask_password(prompt)
-        .await
-        .context(REMOTE_CANCELLED_BY_USER)?;
-    credential.decrypt(IKnowWhatIAmDoingAndIHaveReadTheDocs)
 }
 
 fn check_output(output: &Output) -> Result<()> {
@@ -1782,6 +1723,9 @@ impl GitRepository for SvnRepository {
         async move {
             let info = parse_info(&svn.run(["info", "--xml"]).await?)?;
             let base_revision = info.revision.context("working copy has no revision")?;
+            if let Some(askpass) = askpass.as_ref() {
+                svn.ask_for_wanted_credentials(askpass).await?;
+            }
             let output = svn
                 .run_with_credentials(
                     vec![
@@ -4623,6 +4567,193 @@ Cannot display: file marked as a binary type.
                 .await
                 .is_err()
         );
+    }
+
+    /// A repository behind `svnserve` that lets anyone read it, and only `user` with
+    /// the password `secret` change it.
+    struct ProtectedServer {
+        process: std::process::Child,
+        url: String,
+    }
+
+    impl ProtectedServer {
+        // A test may wait for the server to start.
+        #[allow(clippy::disallowed_methods)]
+        fn start(root: &Path) -> Option<Self> {
+            if which::which("svnserve").is_err() {
+                eprintln!("skipping test because svnserve isn't installed");
+                return None;
+            }
+            let repository = root.join("repository");
+            run(root, "svnadmin", &["create", repository.to_str().unwrap()]);
+            run(
+                root,
+                "svn",
+                &[
+                    "mkdir",
+                    "-q",
+                    "-m",
+                    "Create trunk",
+                    &format!("file://{}/trunk", repository.to_str().unwrap()),
+                ],
+            );
+            fs::write(
+                repository.join("conf/svnserve.conf"),
+                "[general]\nanon-access = read\nauth-access = write\npassword-db = passwd\n",
+            )
+            .unwrap();
+            fs::write(repository.join("conf/passwd"), "[users]\nuser = secret\n").unwrap();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let process = std::process::Command::new("svnserve")
+                .args(["--daemon", "--foreground", "--listen-host", "127.0.0.1"])
+                .arg("--listen-port")
+                .arg(port.to_string())
+                .arg("--root")
+                .arg(&repository)
+                .spawn()
+                .unwrap();
+            let server = Self {
+                process,
+                url: format!("svn://127.0.0.1:{port}"),
+            };
+            for _ in 0..100 {
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    return Some(server);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("svnserve didn't start");
+        }
+    }
+
+    impl Drop for ProtectedServer {
+        fn drop(&mut self) {
+            self.process.kill().ok();
+            self.process.wait().ok();
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_branches_on_a_server_that_asks_for_credentials(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let Some(server) = ProtectedServer::start(root.path()) else {
+            return;
+        };
+        let working_copy = root.path().join("working-copy");
+        run(
+            root.path(),
+            "svn",
+            &[
+                "checkout",
+                "-q",
+                &format!("{}/trunk", server.url),
+                working_copy.to_str().unwrap(),
+            ],
+        );
+        let repository = open(&working_copy, cx);
+        let env = Arc::new(HashMap::default());
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let askpass_answering = |password: &'static str, cx: &mut TestAppContext| {
+            let prompts = prompts.clone();
+            AskPassDelegate::new(&mut cx.to_async(), move |prompt, response, _| {
+                let answer = if prompt.starts_with("Username") {
+                    "user"
+                } else {
+                    password
+                };
+                prompts.lock().push(prompt);
+                response.send(answer.try_into().unwrap()).ok();
+            })
+        };
+        let fetch = |askpass: AskPassDelegate, cx: &mut TestAppContext| {
+            repository.fetch(FetchOptions::All, Some(askpass), env.clone(), cx.to_async())
+        };
+
+        // Anyone can read, so looking for updates asks nothing.
+        fetch(askpass_answering("secret", cx), cx).await.unwrap();
+        assert_eq!(prompts.lock().len(), 0);
+
+        // A branch can't be created without credentials, and nothing can ask for them.
+        let error = repository
+            .create_branch("feature".to_string(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Check for Updates"), "{error}");
+
+        // The next look for updates asks, because the server refused. A wrong password
+        // is found out by the command that needs it, and is asked for again.
+        fetch(askpass_answering("wrong", cx), cx).await.unwrap();
+        assert_eq!(
+            *prompts.lock(),
+            [
+                format!("Username for {}:", server.url),
+                "Password for 'user':".to_string()
+            ]
+        );
+        let error = repository
+            .create_branch("feature".to_string(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Check for Updates"), "{error}");
+        fetch(askpass_answering("secret", cx), cx).await.unwrap();
+        assert_eq!(prompts.lock().len(), 4);
+
+        // With the credentials remembered, branches are created, renamed and deleted,
+        // and nothing asks again.
+        repository
+            .create_branch("feature".to_string(), None)
+            .await
+            .unwrap();
+        repository
+            .rename_branch("branches/feature".to_string(), "renamed".to_string())
+            .await
+            .unwrap();
+        repository.change_branch("trunk".to_string()).await.unwrap();
+        repository
+            .delete_branch(false, "branches/renamed".to_string(), true)
+            .await
+            .unwrap();
+        fetch(askpass_answering("secret", cx), cx).await.unwrap();
+        assert_eq!(prompts.lock().len(), 4);
+        assert_eq!(
+            branch_names(&repository.branches().await.unwrap().branches),
+            [("trunk".to_string(), true)]
+        );
+
+        // Committing asks by itself, and remembers too.
+        credentials::forget(&server.url);
+        write_file(&working_copy, "a.txt", "one\n");
+        repository
+            .stage_paths(vec![repo_path("a.txt")], env.clone())
+            .await
+            .unwrap();
+        repository
+            .commit(
+                "Add a file".into(),
+                None,
+                CommitOptions::default(),
+                askpass_answering("secret", cx),
+                env.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prompts.lock().len(), 6);
+        repository
+            .create_branch("another".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(prompts.lock().len(), 6);
     }
 
     #[gpui::test]
