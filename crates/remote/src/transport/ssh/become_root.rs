@@ -216,6 +216,11 @@ fn proxy_config(options: &SshConnectionOptions, public_key: &str) -> ProxyConfig
         "ControlMaster=no".to_string(),
         "-o".to_string(),
         "ControlPath=none".to_string(),
+        // The proxy gives the same password to every prompt of the login, so a
+        // mistyped one would be refused three times, and three refusals are
+        // enough for some hosts to lock the account.
+        "-o".to_string(),
+        "NumberOfPasswordPrompts=1".to_string(),
     ];
     command.extend(options.args.iter().flatten().cloned());
     if let Some(timeout) = options.connection_timeout {
@@ -370,6 +375,8 @@ mod tests {
             .map(String::as_str)
             .collect::<Vec<_>>();
         assert_eq!(command[0], "ssh");
+        // A mistyped password is tried once, not three times.
+        assert!(command.contains(&"NumberOfPasswordPrompts=1"));
         assert!(
             command.ends_with(&[
                 "-o",
